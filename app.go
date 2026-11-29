@@ -20,15 +20,14 @@ type App struct {
 	pageMux        *http.ServeMux
 	routes         []*Route
 	routesByID     map[string]*Route
+	actions        []registeredAction
+	actionsByName  map[string]registeredAction
 	entryJS        string
 	entryCSS       []string
 	assetsFS       fs.FS
 	devServerURL   string
 	maxActionBytes int64
 	csrf           *http.CrossOriginProtection
-
-	// revalidationHook is invoked by Phase 2 action handling.
-	revalidateSink func(w http.ResponseWriter, r *http.Request, rt *Route)
 }
 
 // Option configures an App instance.
@@ -57,10 +56,12 @@ func New(opts ...Option) *App {
 		mux:            http.NewServeMux(),
 		pageMux:        http.NewServeMux(),
 		routesByID:     make(map[string]*Route),
+		actionsByName:  make(map[string]registeredAction),
 		entryJS:        "/assets/entry.js",
 		maxActionBytes: defaultMaxActionBytes,
 		csrf:           http.NewCrossOriginProtection(),
 	}
+	a.mux.HandleFunc("POST /_arc/action/{name}", a.handleAction)
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -179,11 +180,37 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 }
 
 func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf *Route) {
-	if a.revalidateSink != nil {
-		a.revalidateSink(w, r, leaf)
+	stream, sctx := newDeferStream(r.Context())
+	defer stream.cancel()
+
+	matches, chainIDs, head, err := runChain(sctx, r, leaf, nil)
+	if err != nil {
+		stream.abort()
+		var redir *RedirectError
+		if errors.As(err, &redir) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"kind":     "redirect",
+				"location": redir.URL,
+			})
+			_ = http.NewResponseController(w).Flush()
+		}
 		return
 	}
-	a.servePage(w, r, leaf)
+	stream.closeWhenDone()
+
+	rc := http.NewResponseController(w)
+	enc := json.NewEncoder(w)
+	if err := enc.Encode(map[string]any{
+		"kind":    "init",
+		"url":     r.URL.RequestURI(),
+		"chain":   chainIDs,
+		"matches": matches,
+		"title":   head.Title,
+	}); err != nil {
+		return
+	}
+	_ = rc.Flush()
+	streamNDJSONDefers(r.Context(), w, rc, enc, stream)
 }
 
 func (a *App) writeNDJSONRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, matches []matchPayload, chainIDs []string, head Head) {
