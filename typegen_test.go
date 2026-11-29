@@ -21,7 +21,14 @@ type tgStats struct {
 	Completed int `json:"completed"`
 }
 
+type embeddedBase struct {
+	ID string `json:"id"`
+}
+
 type tgPageData struct {
+	embeddedBase
+	FirstName string              `json:"first-name"`
+	Raw       []byte              `json:"raw"`
 	Note      *string             `json:"note,omitempty"`
 	UpdatedAt time.Time           `json:"updatedAt"`
 	Tree      treeNode            `json:"tree"`
@@ -48,6 +55,9 @@ func TestWriteTypesEmitsRoutesActionsDeferAndRecursiveStructs(t *testing.T) {
 		"children?: treeNode[];",
 		"export interface tgStats {",
 		"completed: number;",
+		"id: string;",
+		`"first-name": string;`,
+		"raw: string;",
 		"note?: string | null;",
 		"updatedAt: string;",
 		"stats: Promise<tgStats>;",

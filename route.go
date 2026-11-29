@@ -153,12 +153,17 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 
 	var wg sync.WaitGroup
 	for i, node := range chain {
-		if skipIDs[node.ID] {
+		if node.IsLayout && skipIDs[node.ID] {
 			continue
 		}
 		wg.Add(1)
 		go func(idx int, nd *Route) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					errs[idx] = fmt.Errorf("panic in loader %s: %v", nd.ID, rec)
+				}
+			}()
 			data, err := nd.loader(ctx, r)
 			if err != nil {
 				errs[idx] = err
@@ -180,9 +185,9 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 	}
 
 	var head Head
-	var active []matchPayload
+	active := make([]matchPayload, 0, len(chain))
 	for i, node := range chain {
-		if skipIDs[node.ID] {
+		if node.IsLayout && skipIDs[node.ID] {
 			continue
 		}
 		active = append(active, results[i])

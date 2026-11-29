@@ -20,6 +20,7 @@ import React, { Suspense, use, useState, act } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArcProvider,
+  Form,
   Link,
   Outlet,
   defineRoutes,
@@ -173,6 +174,81 @@ describe("ArcProvider client runtime", () => {
     expect(rootEl.querySelector('[data-testid="toggle"]')?.textContent).toBe("open");
     expect(document.title).toBe("Settings · Arc");
     expect(calls[calls.length - 1].headers["X-Arc-Loaded"]).toBe("root");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test("handles non-NDJSON 403/500 action errors and submits Form as urlencoded", async () => {
+    document.body.innerHTML = `<div id="root"></div>`;
+    const rootEl = document.getElementById("root")!;
+    let lastContentType = "";
+    let lastBody = "";
+    let actionErrorText = "";
+
+    function FormPage() {
+      const failAct = useAction("err.forbidden");
+      return (
+        <div>
+          <button
+            data-testid="fail-btn"
+            onClick={async () => {
+              const res = await failAct.submit({});
+              actionErrorText = res.error ?? "";
+            }}
+          >
+            Fail
+          </button>
+          <Form action="tasks.form" data-testid="form">
+            <input name="count" defaultValue="5" />
+            <input name="done" type="checkbox" defaultChecked />
+            <button type="submit">Submit</button>
+          </Form>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      lastContentType = headers["Content-Type"] ?? "";
+      lastBody = String(init?.body ?? "");
+
+      if (url === "/_arc/action/err.forbidden") {
+        return new Response("cross-origin request rejected", {
+          status: 403,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      return new Response(JSON.stringify({ kind: "action", ok: true }), {
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    }) as typeof fetch;
+
+    const root = createRoot(rootEl);
+    await act(async () => {
+      root.render(
+        <ArcProvider
+          routes={defineRoutes({ form: FormPage })}
+          initialPayload={{ url: "/f", chain: ["form"], matches: [{ id: "form", data: {} }] }}
+          fetchImpl={mockFetch}
+        />
+      );
+    });
+
+    await act(async () => {
+      (rootEl.querySelector('[data-testid="fail-btn"]') as HTMLElement).click();
+    });
+    expect(actionErrorText).toBe("cross-origin request rejected");
+
+    await act(async () => {
+      const formEl = rootEl.querySelector('[data-testid="form"]') as HTMLFormElement;
+      formEl.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(lastContentType).toContain("application/x-www-form-urlencoded");
+    expect(lastBody).toContain("count=5");
+    expect(lastBody).toContain("done=on");
 
     await act(async () => {
       root.unmount();

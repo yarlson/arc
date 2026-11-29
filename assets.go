@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"path"
 	"sort"
 	"strings"
 )
@@ -21,7 +22,6 @@ func WithAssets(fsys fs.FS) Option {
 		if fsys == nil {
 			return
 		}
-		a.assetsFS = fsys
 		if entryJS, entryCSS, ok := readViteManifest(fsys); ok {
 			a.entryJS = entryJS
 			a.entryCSS = entryCSS
@@ -29,6 +29,16 @@ func WithAssets(fsys fs.FS) Option {
 		if sub, err := fs.Sub(fsys, "assets"); err == nil {
 			fileServer := http.StripPrefix("/assets/", http.FileServerFS(sub))
 			a.mux.Handle("GET /assets/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rel := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/assets/")), "/")
+				if rel == "" || rel == "." {
+					http.NotFound(w, r)
+					return
+				}
+				info, err := fs.Stat(sub, rel)
+				if err != nil || info.IsDir() {
+					http.NotFound(w, r)
+					return
+				}
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				fileServer.ServeHTTP(w, r)
 			}))

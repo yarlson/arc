@@ -55,7 +55,16 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
 		reflect.Float32, reflect.Float64:
 		return "number"
-	case reflect.Slice, reflect.Array:
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return "string"
+		}
+		elem := e.tsType(t.Elem())
+		if strings.Contains(elem, " ") {
+			return "(" + elem + ")[]"
+		}
+		return elem + "[]"
+	case reflect.Array:
 		elem := e.tsType(t.Elem())
 		if strings.Contains(elem, " ") {
 			return "(" + elem + ")[]"
@@ -96,6 +105,12 @@ func (e *tsEmitter) allocateName(base string) string {
 func (e *tsEmitter) structBody(t reflect.Type) string {
 	var b strings.Builder
 	b.WriteString("{\n")
+	e.writeStructFields(&b, t)
+	b.WriteString("}")
+	return b.String()
+}
+
+func (e *tsEmitter) writeStructFields(b *strings.Builder, t reflect.Type) {
 	for i := range t.NumField() {
 		f := t.Field(i)
 		if !f.IsExported() {
@@ -104,6 +119,16 @@ func (e *tsEmitter) structBody(t reflect.Type) string {
 		tag := f.Tag.Get("json")
 		if tag == "-" {
 			continue
+		}
+		if f.Anonymous && tag == "" {
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct && ft != timeReflectType {
+				e.writeStructFields(b, ft)
+				continue
+			}
 		}
 		name := f.Name
 		optional := false
@@ -122,10 +147,25 @@ func (e *tsEmitter) structBody(t reflect.Type) string {
 		if optional {
 			optMark = "?"
 		}
-		fmt.Fprintf(&b, "  %s%s: %s;\n", name, optMark, e.tsType(f.Type))
+		fmt.Fprintf(b, "  %s%s: %s;\n", formatTSPropName(name), optMark, e.tsType(f.Type))
 	}
-	b.WriteString("}")
-	return b.String()
+}
+
+func formatTSPropName(name string) string {
+	for i, r := range name {
+		isAlpha := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '$'
+		isDigit := r >= '0' && r <= '9'
+		if i == 0 && !isAlpha {
+			return fmt.Sprintf("%q", name)
+		}
+		if i > 0 && !isAlpha && !isDigit {
+			return fmt.Sprintf("%q", name)
+		}
+	}
+	if name == "" {
+		return `""`
+	}
+	return name
 }
 
 // WriteTypes emits TypeScript definitions for all registered routes and actions.

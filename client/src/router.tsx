@@ -98,22 +98,14 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
   };
 }
 
-function commonParentSegments(prevUrl: string, nextUrl: string, chain: string[]): string[] {
-  if (chain.length <= 1) return [];
-  const prevParts = prevUrl.split("?")[0].split("/").filter(Boolean);
-  const nextParts = nextUrl.split("?")[0].split("/").filter(Boolean);
-  // Keep root layout loaded; keep intermediate layouts only when their path prefix matches.
-  const keep: string[] = [chain[0]];
-  if (
-    chain.length > 2 &&
-    prevParts.length >= 2 &&
-    nextParts.length >= 2 &&
-    prevParts[0] === nextParts[0] &&
-    prevParts[1] === nextParts[1]
-  ) {
-    keep.push(chain[1]);
-  }
-  return keep;
+function commonParentSegments(chain: string[]): string[] {
+  // Only reuse the root layout automatically; parameterized intermediate layouts
+  // always reload on navigation to avoid serving stale data when params change.
+  return chain.length > 1 ? [chain[0]] : [];
+}
+
+function isNDJSONResponse(res: Response): boolean {
+  return (res.headers.get("content-type") ?? "").includes("application/x-ndjson");
 }
 
 export function ArcProvider({
@@ -134,7 +126,8 @@ export function ArcProvider({
   const [state, setState] = useState<RouterState>(() => {
     const init = initialPayload ?? window.__ARC_INIT__ ?? { url: "/", chain: [], matches: [] };
     const store = initStoreRef.current!;
-    for (const f of window.__ARC_DEFER__ ?? []) {
+    const buffered = window.__ARC_DEFER__?.splice(0) ?? [];
+    for (const f of buffered) {
       store.push(f);
     }
     return buildInitialState(init, store);
@@ -146,9 +139,17 @@ export function ArcProvider({
 
   useEffect(() => {
     const store = initStoreRef.current!;
+    // Drain any frames buffered between initial render and effect commit.
+    const lateBuffered = window.__ARC_DEFER__?.splice(0) ?? [];
+    for (const f of lateBuffered) {
+      store.push(f);
+    }
     window.__ARC_PUSH__ = (frame: DeferFrame) => store.push(frame);
     return () => {
-      window.__ARC_PUSH__ = undefined;
+      window.__ARC_PUSH__ = (frame: DeferFrame) => {
+        window.__ARC_DEFER__ = window.__ARC_DEFER__ ?? [];
+        window.__ARC_DEFER__.push(frame);
+      };
     };
   }, []);
 
@@ -190,7 +191,7 @@ export function ArcProvider({
 
       setState((prev) => ({ ...prev, navigating: true }));
 
-      const loaded = commonParentSegments(stateRef.current.url, to, stateRef.current.chain);
+      const loaded = commonParentSegments(stateRef.current.chain);
       const headers: Record<string, string> = {
         Accept: "application/x-ndjson",
       };
@@ -201,6 +202,10 @@ export function ArcProvider({
       try {
         const res = await fetchFn(to, { headers, signal: controller.signal });
         if (controller.signal.aborted) return;
+        if (!isNDJSONResponse(res)) {
+          setState((prev) => ({ ...prev, navigating: false }));
+          return;
+        }
         const navStore = new DeferStore();
         await readNDJSON(res, (frame) => {
           if (controller.signal.aborted) return;
@@ -224,7 +229,6 @@ export function ArcProvider({
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === "AbortError") return;
         setState((prev) => ({ ...prev, navigating: false }));
-        throw err;
       }
     },
     [applyInitFrame, fetchFn]
@@ -245,18 +249,28 @@ export function ArcProvider({
       name: string,
       payload: unknown
     ): Promise<{ ok: boolean; data?: Out; error?: string }> => {
+      const isFormBody = payload instanceof URLSearchParams;
       const res = await fetchFn(`/_arc/action/${encodeURIComponent(name)}`, {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": isFormBody
+            ? "application/x-www-form-urlencoded; charset=utf-8"
+            : "application/json",
           Accept: "application/x-ndjson",
           "X-Arc-Route": stateRef.current.url,
         },
-        body: JSON.stringify(payload ?? {}),
+        body: isFormBody ? payload.toString() : JSON.stringify(payload ?? {}),
       });
+
+      if (!isNDJSONResponse(res)) {
+        const text = (await res.text()).trim();
+        return { ok: false, error: text || res.statusText || "action failed" };
+      }
 
       const revalStore = new DeferStore();
       let actionResult: { ok: boolean; data?: Out; error?: string } = { ok: res.ok };
+      let pendingRedirect: string | null = null;
+      let sawInitOrRedirect = false;
 
       await readNDJSON(res, (frame) => {
         if (frame.kind === "action") {
@@ -265,9 +279,18 @@ export function ArcProvider({
             data: frame.data as Out | undefined,
             error: typeof frame.error === "string" ? frame.error : undefined,
           };
+          if (typeof frame.redirect === "string" && frame.redirect !== "") {
+            pendingRedirect = frame.redirect;
+          }
+          return;
+        }
+        if (frame.kind === "redirect" && typeof frame.location === "string") {
+          sawInitOrRedirect = true;
+          void navigate(frame.location, { replace: true });
           return;
         }
         if (frame.kind === "init") {
+          sawInitOrRedirect = true;
           applyInitFrame(
             frame as unknown as InitPayload,
             revalStore,
@@ -281,9 +304,13 @@ export function ArcProvider({
         }
       });
 
+      if (pendingRedirect && !sawInitOrRedirect) {
+        void navigate(pendingRedirect, { replace: true });
+      }
+
       return actionResult;
     },
-    [applyInitFrame, fetchFn]
+    [applyInitFrame, fetchFn, navigate]
   );
 
   const rootID = state.chain[0];
@@ -395,6 +422,7 @@ export function Link({
 export function Form({
   action,
   onResult,
+  onSubmit,
   children,
   ...rest
 }: Omit<React.FormHTMLAttributes<HTMLFormElement>, "action"> & {
@@ -408,14 +436,17 @@ export function Form({
       action={`/_arc/action/${encodeURIComponent(action)}`}
       {...rest}
       onSubmit={(e) => {
-        if (!ctx) return;
+        onSubmit?.(e);
+        if (e.defaultPrevented || !ctx) return;
         e.preventDefault();
         const fd = new FormData(e.currentTarget);
-        const payload: Record<string, unknown> = {};
+        const params = new URLSearchParams();
         fd.forEach((v, k) => {
-          payload[k] = v;
+          if (typeof v === "string") {
+            params.append(k, v);
+          }
         });
-        void ctx.submitAction(action, payload).then((res) => {
+        void ctx.submitAction(action, params).then((res) => {
           onResult?.(res);
         });
       }}

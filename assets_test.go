@@ -56,6 +56,19 @@ func TestWithAssetsResolvesViteManifestAndServesImmutableAssets(t *testing.T) {
 	if strings.Contains(travRec.Body.String(), "do not expose") {
 		t.Fatalf("path traversal exposed secret.txt!")
 	}
+
+	// 4. Missing asset & directory listing return 404 without immutable Cache-Control
+	for _, p := range []string{"/assets/", "/assets/missing.js"} {
+		r := httptest.NewRequest("GET", "http://example.com"+p, nil)
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, r)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s, got %d", p, rec.Code)
+		}
+		if strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+			t.Fatalf("immutable Cache-Control must not be set on 404 for %s", p)
+		}
+	}
 }
 
 func TestWithDevServerInjectsViteClientHMR(t *testing.T) {

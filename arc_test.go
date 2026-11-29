@@ -204,3 +204,49 @@ func TestLoaderRedirectWorksForBothHTMLAndNDJSON(t *testing.T) {
 		t.Fatalf("expected NDJSON redirect frame, got %s", recJSON.Body.String())
 	}
 }
+
+func TestLoaderPanicRecoversWithoutCrashingOrLeaking(t *testing.T) {
+	app := arc.New()
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		panic("sensitive internal stack")
+	})
+
+	req := httptest.NewRequest("GET", "http://example.com/boom", nil)
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "sensitive internal stack") {
+		t.Fatalf("panic detail leaked: %s", rec.Body.String())
+	}
+}
+
+func TestLoaderRejectsOpenRedirectAndNeverSkipsLeafRoute(t *testing.T) {
+	app := arc.New()
+	arc.Page(app, "/evil", "evil", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		return struct{}{}, arc.Redirect("https://evil.example/phish", http.StatusFound)
+	})
+	arc.Page(app, "/leaf", "leaf", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+		return map[string]string{"ok": "yes"}, nil
+	})
+
+	// 1. External loader redirect rejected with 400
+	badReq := httptest.NewRequest("GET", "http://example.com/evil", nil)
+	badRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for external loader redirect, got %d", badRec.Code)
+	}
+
+	// 2. X-Arc-Loaded containing leaf route ID must NOT skip the leaf
+	leafReq := httptest.NewRequest("GET", "http://example.com/leaf", nil)
+	leafReq.Header.Set("Accept", "application/x-ndjson")
+	leafReq.Header.Set("X-Arc-Loaded", "leaf")
+	leafRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(leafRec, leafReq)
+	if !strings.Contains(leafRec.Body.String(), `"ok":"yes"`) {
+		t.Fatalf("leaf route was skipped unexpectedly: %s", leafRec.Body.String())
+	}
+}

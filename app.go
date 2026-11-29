@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"io/fs"
 	"net/http"
 	"strings"
 )
@@ -24,7 +23,6 @@ type App struct {
 	actionsByName  map[string]registeredAction
 	entryJS        string
 	entryCSS       []string
-	assetsFS       fs.FS
 	devServerURL   string
 	maxActionBytes int64
 	csrf           *http.CrossOriginProtection
@@ -156,15 +154,20 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 		stream.abort()
 		var redir *RedirectError
 		if errors.As(err, &redir) {
+			target, ok := sanitizeRelativePath(redir.URL)
+			if !ok {
+				http.Error(w, "invalid redirect target", http.StatusBadRequest)
+				return
+			}
 			if isNDJSON {
 				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"kind":     "redirect",
-					"location": redir.URL,
+					"location": target,
 				})
 				return
 			}
-			http.Redirect(w, r, redir.URL, redir.Code)
+			http.Redirect(w, r, target, redir.Code)
 			return
 		}
 		http.Error(w, "loader error", http.StatusInternalServerError)
@@ -188,11 +191,13 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 		stream.abort()
 		var redir *RedirectError
 		if errors.As(err, &redir) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"kind":     "redirect",
-				"location": redir.URL,
-			})
-			_ = http.NewResponseController(w).Flush()
+			if target, ok := sanitizeRelativePath(redir.URL); ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"kind":     "redirect",
+					"location": target,
+				})
+				_ = http.NewResponseController(w).Flush()
+			}
 		}
 		return
 	}

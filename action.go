@@ -13,6 +13,19 @@ import (
 	"strings"
 )
 
+// UserError is an explicit user-facing action error whose message is safe to
+// return to clients with HTTP 422.
+type UserError struct {
+	Message string
+}
+
+func (e *UserError) Error() string { return e.Message }
+
+// ActionError creates an explicit user-facing error for action handlers.
+func ActionError(message string) error {
+	return &UserError{Message: message}
+}
+
 type registeredAction struct {
 	name    string
 	inType  reflect.Type
@@ -34,7 +47,7 @@ func Action[In, Out any](app *App, name string, fn func(context.Context, *http.R
 		outType: reflect.TypeFor[Out](),
 		invoke: func(ctx context.Context, r *http.Request) (any, error) {
 			var in In
-			if err := decodeActionInput(r, &in); err != nil {
+			if err := decodeActionInput(r, &in, app.maxActionBytes); err != nil {
 				return nil, err
 			}
 			return fn(ctx, r, in)
@@ -60,6 +73,11 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, a.maxActionBytes)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 
 	out, err := act.invoke(r.Context(), r)
 	if err != nil {
@@ -83,17 +101,32 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 			a.writeActionResponse(w, r, nil, target, redir.Code)
 			return
 		}
+		var userErr *UserError
+		if errors.As(err, &userErr) {
+			if wantsNDJSON(r) {
+				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"kind":  "action",
+					"ok":    false,
+					"error": userErr.Message,
+				})
+				return
+			}
+			http.Error(w, userErr.Message, http.StatusUnprocessableEntity)
+			return
+		}
 		if wantsNDJSON(r) {
 			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-			w.WriteHeader(http.StatusUnprocessableEntity)
+			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"kind":  "action",
 				"ok":    false,
-				"error": err.Error(),
+				"error": "action failed",
 			})
 			return
 		}
-		http.Error(w, "action failed", http.StatusUnprocessableEntity)
+		http.Error(w, "action failed", http.StatusInternalServerError)
 		return
 	}
 
@@ -194,7 +227,7 @@ func safeRefererPath(r *http.Request) string {
 	return "/"
 }
 
-func decodeActionInput[In any](r *http.Request, dst *In) error {
+func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error {
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
 		dec := json.NewDecoder(r.Body)
@@ -212,7 +245,7 @@ func decodeActionInput[In any](r *http.Request, dst *In) error {
 	}
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(defaultMaxActionBytes); err != nil {
+		if err := r.ParseMultipartForm(maxMemory); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				return err

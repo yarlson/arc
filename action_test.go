@@ -141,3 +141,35 @@ func TestActionRejectsOpenRedirect(t *testing.T) {
 		t.Fatalf("expected 400 for external open redirect, got %d", rec.Code)
 	}
 }
+
+func TestActionDistinguishesUserErrorFromInternalError(t *testing.T) {
+	app := arc.New()
+	arc.Action(app, "err.user", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+		return struct{}{}, arc.ActionError("title is required")
+	})
+	arc.Action(app, "err.internal", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+		return struct{}{}, context.DeadlineExceeded
+	})
+
+	// 1. UserError -> 422 with message
+	uReq := httptest.NewRequest("POST", "http://example.com/_arc/action/err.user", strings.NewReader(`{}`))
+	uReq.Header.Set("Content-Type", "application/json")
+	uReq.Header.Set("Accept", "application/x-ndjson")
+	uReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	uRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(uRec, uReq)
+	if uRec.Code != http.StatusUnprocessableEntity || !strings.Contains(uRec.Body.String(), `"title is required"`) {
+		t.Fatalf("expected 422 with user message, got %d: %s", uRec.Code, uRec.Body.String())
+	}
+
+	// 2. Internal error -> 500 with sanitized message (no raw error leaked)
+	iReq := httptest.NewRequest("POST", "http://example.com/_arc/action/err.internal", strings.NewReader(`{}`))
+	iReq.Header.Set("Content-Type", "application/json")
+	iReq.Header.Set("Accept", "application/x-ndjson")
+	iReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	iRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(iRec, iReq)
+	if iRec.Code != http.StatusInternalServerError || strings.Contains(iRec.Body.String(), "deadline") {
+		t.Fatalf("expected 500 without leaking internal error, got %d: %s", iRec.Code, iRec.Body.String())
+	}
+}

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"embed"
-	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -127,7 +126,7 @@ func newApp(devOrigin string) *arc.App {
 	arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
 		title := strings.TrimSpace(in.Title)
 		if title == "" {
-			return CreateTaskOutput{}, errors.New("title is required")
+			return CreateTaskOutput{}, arc.ActionError("title is required")
 		}
 		store.mu.Lock()
 		id := fmt.Sprintf("t-%d", len(store.tasks)+1)
