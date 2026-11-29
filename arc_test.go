@@ -1,0 +1,206 @@
+package arc_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/yarlson/arc"
+)
+
+type rootData struct {
+	User string `json:"user"`
+}
+
+type projectData struct {
+	ProjectID string `json:"projectId"`
+}
+
+type statsData struct {
+	Done  int `json:"done"`
+	Total int `json:"total"`
+}
+
+type tasksData struct {
+	Title string               `json:"title"`
+	Stats arc.Defer[statsData] `json:"stats"`
+	Risky arc.Defer[string]    `json:"risky"`
+}
+
+type settingsData struct {
+	Region string `json:"region"`
+}
+
+func TestInitialGetRendersDynamicHeadAndStreamsDeferredGoroutines(t *testing.T) {
+	gate := make(chan struct{})
+	app := arc.New(arc.WithEntry("/assets/main.js", "/assets/main.css"))
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+		return rootData{User: "Yaroslav"}, nil
+	}, arc.Meta(func(d rootData) arc.Head {
+		return arc.Head{Title: "Arc"}
+	}))
+
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+		return projectData{ProjectID: r.PathValue("id")}, nil
+	}, arc.Parent(root))
+
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (tasksData, error) {
+		return tasksData{
+			Title: "Sprint </script><script>alert(1)</script>\u2028",
+			Stats: arc.Async(ctx, func(ctx context.Context) (statsData, error) {
+				<-gate
+				return statsData{Done: 5, Total: 8}, nil
+			}),
+			Risky: arc.Async(ctx, func(ctx context.Context) (string, error) {
+				panic("secret db error")
+			}),
+		}, nil
+	}, arc.Parent(proj), arc.Meta(func(d tasksData) arc.Head {
+		return arc.Head{
+			Title:       "Tasks · Arc",
+			Description: `Safe <"desc">`,
+		}
+	}))
+
+	close(gate)
+
+	req := httptest.NewRequest("GET", "http://example.com/projects/42/tasks", nil)
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+
+	if !strings.Contains(body, "<title>Tasks · Arc</title>") {
+		t.Fatalf("missing dynamic title in HTML:\n%s", body)
+	}
+	if !strings.Contains(body, `rel="stylesheet" href="/assets/main.css"`) {
+		t.Fatalf("missing stylesheet link in HTML:\n%s", body)
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatalf("XSS script breakout detected in HTML:\n%s", body)
+	}
+	if strings.Contains(body, "\u2028") {
+		t.Fatalf("unescaped U+2028 found in HTML:\n%s", body)
+	}
+	if strings.Contains(body, "secret db error") {
+		t.Fatalf("raw panic message leaked to client:\n%s", body)
+	}
+	if !strings.Contains(body, `"done":5,"total":8`) {
+		t.Fatalf("missing resolved deferred stats in HTML:\n%s", body)
+	}
+	if !strings.Contains(body, `"ok":false,"error":"deferred load failed"`) {
+		t.Fatalf("missing sanitized panic error frame in HTML:\n%s", body)
+	}
+}
+
+func TestSoftNavSkipsAlreadyLoadedParentLayouts(t *testing.T) {
+	var rootRuns, projRuns, settingsRuns atomic.Int32
+	app := arc.New()
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+		rootRuns.Add(1)
+		return rootData{User: "Yaroslav"}, nil
+	})
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+		projRuns.Add(1)
+		return projectData{ProjectID: r.PathValue("id")}, nil
+	}, arc.Parent(root))
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, r *http.Request) (settingsData, error) {
+		settingsRuns.Add(1)
+		return settingsData{Region: "eu-central-1"}, nil
+	}, arc.Parent(proj))
+
+	req := httptest.NewRequest("GET", "http://example.com/projects/42/settings", nil)
+	req.Header.Set("Accept", "application/x-ndjson")
+	req.Header.Set("X-Arc-Loaded", "root,project")
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rootRuns.Load() != 0 || projRuns.Load() != 0 || settingsRuns.Load() != 1 {
+		t.Fatalf("expected root=0 proj=0 settings=1, got root=%d proj=%d settings=%d",
+			rootRuns.Load(), projRuns.Load(), settingsRuns.Load())
+	}
+
+	var frame struct {
+		Kind    string   `json:"kind"`
+		Chain   []string `json:"chain"`
+		Matches []struct {
+			ID   string       `json:"id"`
+			Data settingsData `json:"data"`
+		} `json:"matches"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rec.Body.String())), &frame); err != nil {
+		t.Fatalf("invalid NDJSON frame: %v\nbody=%s", err, rec.Body.String())
+	}
+	if frame.Kind != "init" || len(frame.Chain) != 3 || len(frame.Matches) != 1 || frame.Matches[0].Data.Region != "eu-central-1" {
+		t.Fatalf("unexpected soft-nav frame: %+v", frame)
+	}
+}
+
+func TestClientDisconnectCancelsDeferredGoroutines(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+
+	app := arc.New()
+	arc.Page(app, "/slow", "slow", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+		return map[string]any{
+			"slow": arc.Async(ctx, func(ctx context.Context) (string, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				return "", ctx.Err()
+			}),
+		}, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("GET", "http://example.com/slow", nil).WithContext(ctx)
+	req.Header.Set("Accept", "application/x-ndjson")
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		app.Handler().ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	<-started
+	cancel()
+	<-canceled
+	<-done
+}
+
+func TestLoaderRedirectWorksForBothHTMLAndNDJSON(t *testing.T) {
+	app := arc.New()
+	arc.Page(app, "/private", "private", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		return struct{}{}, arc.Redirect("/login", http.StatusFound)
+	})
+
+	// HTML GET -> 302
+	reqHTML := httptest.NewRequest("GET", "http://example.com/private", nil)
+	recHTML := httptest.NewRecorder()
+	app.Handler().ServeHTTP(recHTML, reqHTML)
+	if recHTML.Code != http.StatusFound || recHTML.Header().Get("Location") != "/login" {
+		t.Fatalf("expected 302 -> /login, got %d -> %q", recHTML.Code, recHTML.Header().Get("Location"))
+	}
+
+	// NDJSON GET -> {"kind":"redirect","location":"/login"}
+	reqJSON := httptest.NewRequest("GET", "http://example.com/private", nil)
+	reqJSON.Header.Set("Accept", "application/x-ndjson")
+	recJSON := httptest.NewRecorder()
+	app.Handler().ServeHTTP(recJSON, reqJSON)
+	if !strings.Contains(recJSON.Body.String(), `"kind":"redirect"`) || !strings.Contains(recJSON.Body.String(), `"/login"`) {
+		t.Fatalf("expected NDJSON redirect frame, got %s", recJSON.Body.String())
+	}
+}
