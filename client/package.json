@@ -1,16 +1,40 @@
 {
   "name": "@yarlson/arc",
   "version": "0.1.0",
-  "private": true,
+  "description": "React 19 client runtime and Vite plugin for github.com/yarlson/arc",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yarlson/arc.git",
+    "directory": "client"
+  },
+  "homepage": "https://yarlson.github.io/arc/",
+  "keywords": ["arc", "golang", "react", "vite", "vite-plugin", "fullstack"],
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
     "./vite": {
       "types": "./src/vite.d.ts",
       "default": "./src/vite.mjs"
     }
   },
+  "files": [
+    "dist",
+    "src/vite.mjs",
+    "src/vite.d.ts"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },
