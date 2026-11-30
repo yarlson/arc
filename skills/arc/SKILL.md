@@ -104,3 +104,7 @@ cd ..
 CGO_ENABLED=0 go test -race ./...
 CGO_ENABLED=0 go build .
 ```
+
+## Reference
+
+When a task needs details beyond this skill (and network access is available), fetch `https://yarlson.github.io/arc/llms-full.txt` (~11 KB) for the complete docs in one request, or `https://yarlson.github.io/arc/llms.txt` to select a single guide.
