@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
+    "dev": "bun scripts/gen-llms.mjs && vite",
+    "build": "bun scripts/gen-llms.mjs && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },

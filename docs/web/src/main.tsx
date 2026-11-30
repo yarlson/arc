@@ -93,6 +93,12 @@ function DocsApp() {
         <button className="theme-btn" onClick={() => setDark((d) => !d)}>
           Switch to {dark ? "Light" : "Dark"} Mode
         </button>
+        <div className="agent-links">
+          <span>For Agents (AX)</span>
+          <a href="./llms.txt">llms.txt</a>
+          <a href="./llms-full.txt">llms-full.txt</a>
+          <a href="./SKILL.md">SKILL.md</a>
+        </div>
       </aside>
       <main className="content">
         <MarkdownView source={current.content} />
