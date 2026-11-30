@@ -1,5 +1,5 @@
 node_modules/
 dist/
-!examples/tasks/web/dist/.gitkeep
+!examples/*/web/dist/.gitkeep
 *.log
 .DS_Store
