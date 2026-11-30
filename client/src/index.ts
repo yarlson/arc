@@ -1,5 +1,5 @@
-export { DeferStore, reviveData } from "./defer";
-export type { DeferFrame, TrackedPromise } from "./defer";
+export { DeferStore, reviveData } from "./defer.js";
+export type { DeferFrame, TrackedPromise } from "./defer.js";
 export {
   ArcProvider,
   Form,
@@ -10,5 +10,5 @@ export {
   useAction,
   useLoaderData,
   useNavigation,
-} from "./router";
-export type { ActionMap, InitPayload, RouteMap, RouteMatch } from "./router";
+} from "./router.js";
+export type { ActionMap, InitPayload, RouteMap, RouteMatch } from "./router.js";

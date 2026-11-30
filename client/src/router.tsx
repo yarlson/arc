@@ -7,7 +7,7 @@ import React, {
   useState,
   startTransition,
 } from "react";
-import { DeferFrame, DeferStore, reviveData } from "./defer";
+import { DeferFrame, DeferStore, reviveData } from "./defer.js";
 
 export interface RouteMatch {
   id: string;

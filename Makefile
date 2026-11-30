@@ -12,8 +12,8 @@ test-go: ## Run Go tests with CGO_ENABLED=0, -race, and go vet
 	go test -race -count=1 ./...
 	go vet ./...
 
-test-client: ## Typecheck and test the React 19 client package
-	cd client && bun install --frozen-lockfile && bun run typecheck && bun test
+test-client: ## Typecheck, build, and test the React 19 client package
+	cd client && bun install --frozen-lockfile && bun run typecheck && bun run build && bun test
 
 typegen: ## Regenerate TypeScript definitions for all examples
 	go run ./examples/tasks -typegen examples/tasks/web/src/arc.gen.ts
