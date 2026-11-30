@@ -26,7 +26,8 @@
   "files": [
     "dist",
     "src/vite.mjs",
-    "src/vite.d.ts"
+    "src/vite.d.ts",
+    "README.md"
   ],
   "publishConfig": {
     "access": "public",

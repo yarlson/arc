@@ -10,19 +10,15 @@
 ## 1. Install the Go module and React client
 
 ```bash
-go get github.com/yarlson/arc
+go get github.com/yarlson/arc@v0.1.0
 ```
 
 In your frontend directory (`web/`):
 
-```json
-{
-  "dependencies": {
-    "@yarlson/arc": "^0.1.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
-  }
-}
+```bash
+npm install @yarlson/arc@^0.1.0 react@^19 react-dom@^19
+# or
+bun add @yarlson/arc@^0.1.0 react@^19 react-dom@^19
 ```
 
 ## 2. Define routes and actions in Go
