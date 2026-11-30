@@ -129,10 +129,18 @@ Interactive web docs live in [`docs/web/`](docs/web/) (published at [yarlson.git
 
 ## Agentic Experience (AX)
 
-- **LLM index:** [`https://yarlson.github.io/arc/llms.txt`](https://yarlson.github.io/arc/llms.txt)
+Install the `arc` agent skill (works with Claude Code, Codex, Cursor, Antigravity, and other compatible agents):
+
+```bash
+npx skills add yarlson/arc
+```
+
+Direct LLM documentation endpoints on GitHub Pages:
+
 - **Full single-file docs:** [`https://yarlson.github.io/arc/llms-full.txt`](https://yarlson.github.io/arc/llms-full.txt)
+- **LLM index:** [`https://yarlson.github.io/arc/llms.txt`](https://yarlson.github.io/arc/llms.txt)
 - **Raw markdown guides:** `https://yarlson.github.io/arc/docs/<guide>.md`
-- **Agent Skill:** [`skills/arc/SKILL.md`](skills/arc/SKILL.md) (also served at [`https://yarlson.github.io/arc/SKILL.md`](https://yarlson.github.io/arc/SKILL.md), installable via `npx skills add yarlson/arc`)
+- **Agent Skill:** [`skills/arc/SKILL.md`](skills/arc/SKILL.md) (also served at [`https://yarlson.github.io/arc/SKILL.md`](https://yarlson.github.io/arc/SKILL.md))
 - **Repo agent instructions:** [`AGENTS.md`](AGENTS.md)
 
 ---
