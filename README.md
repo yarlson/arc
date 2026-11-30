@@ -118,7 +118,7 @@ Markdown guides live in [`docs/`](docs/):
 - [Typegen and Vite Integration](docs/typegen-and-vite.md)
 - [Deployment](docs/deployment.md)
 
-Interactive web docs live in [`docs/web/`](docs/web/) (run `make dev-docs` or `make build-docs`).
+Interactive web docs live in [`docs/web/`](docs/web/) (published at [yarlson.github.io/arc](https://yarlson.github.io/arc/), or run locally with `make dev-docs`).
 
 ---
 
