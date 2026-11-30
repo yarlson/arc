@@ -38,6 +38,11 @@ Action <Form action="tasks.create">
 
 ## Quick Start
 
+```bash
+go get github.com/yarlson/arc@v0.1.0
+npm install @yarlson/arc@^0.1.0 react@^19 react-dom@^19
+```
+
 ### Go backend (`main.go`)
 
 ```go
