@@ -36,6 +36,12 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-client-${{ runner.os }}-${{ hashFiles('client/bun.lock') }}
+          restore-keys: bun-client-${{ runner.os }}-
+
       - name: Install, typecheck, test, and build
         run: |
           bun install --frozen-lockfile
