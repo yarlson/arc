@@ -385,6 +385,26 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
   return { submit, pending, error, data };
 }
 
+export type ActionMap = Record<string, { input: unknown; output: unknown }>;
+
+/**
+ * Creates strongly typed route and action hooks bound to your generated
+ * `ArcRoutes` and `ArcActions` interfaces from `arc.gen.ts`.
+ */
+export function createTypedHooks<
+  TRoutes extends object,
+  TActions extends { [K in keyof TActions]: { input: unknown; output: unknown } },
+>() {
+  return {
+    useLoaderData<K extends keyof TRoutes>(_routeID?: K): TRoutes[K] {
+      return useLoaderData<TRoutes[K]>();
+    },
+    useAction<K extends keyof TActions & string>(name: K) {
+      return useAction<TActions[K]["input"], TActions[K]["output"]>(name);
+    },
+  };
+}
+
 export function Link({
   to,
   replace,

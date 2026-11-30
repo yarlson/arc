@@ -5,21 +5,25 @@ import {
   Form,
   Link,
   Outlet,
+  createTypedHooks,
   defineRoutes,
-  useLoaderData,
   useNavigation,
 } from "@yarlson/arc";
-import type { ArcRoutes, Stats } from "./arc.gen";
+import type { ArcActions, ArcRoutes, Stats } from "./arc.gen";
+
+const { useLoaderData } = createTypedHooks<ArcRoutes, ArcActions>();
 
 function RootLayout() {
-  const data = useLoaderData<ArcRoutes["root"]>();
+  const data = useLoaderData("root");
   const { navigating } = useNavigation();
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   return (
-    <div>
-      <header>
-        <strong>Arc Tasks</strong> — {data.user} {navigating ? "(loading...)" : ""}
+    <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 720, margin: "2rem auto", padding: "0 1rem" }}>
+      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #e5e7eb", paddingBottom: "0.75rem" }}>
+        <div>
+          <strong>Arc Tasks</strong> — {data.user} {navigating ? "(loading...)" : ""}
+        </div>
         <button onClick={() => setSidebarOpen((v) => !v)}>
           Sidebar: {sidebarOpen ? "open" : "closed"}
         </button>
@@ -30,12 +34,12 @@ function RootLayout() {
 }
 
 function ProjectLayout() {
-  const data = useLoaderData<ArcRoutes["project"]>();
+  const data = useLoaderData("project");
   return (
     <section>
       <h1>{data.name}</h1>
-      <nav>
-        <Link to={`/projects/${data.id}/tasks`}>Tasks</Link>{" | "}
+      <nav style={{ display: "flex", gap: "1rem", marginBottom: "1rem" }}>
+        <Link to={`/projects/${data.id}/tasks`}>Tasks</Link>
         <Link to={`/projects/${data.id}/settings`}>Settings</Link>
       </nav>
       <Outlet />
@@ -47,13 +51,13 @@ function StatsBadge({ promise }: { promise: Promise<Stats> }) {
   const stats = use(promise);
   return (
     <p>
-      Completed: {stats.completed} / {stats.total}
+      Completed: <strong>{stats.completed} / {stats.total}</strong>
     </p>
   );
 }
 
 function TasksPage() {
-  const data = useLoaderData<ArcRoutes["tasks"]>();
+  const data = useLoaderData("tasks");
   return (
     <main>
       <ul>
@@ -66,7 +70,7 @@ function TasksPage() {
       <Suspense fallback={<p>Loading stats...</p>}>
         <StatsBadge promise={data.stats} />
       </Suspense>
-      <Form action="tasks.create">
+      <Form action="tasks.create" style={{ display: "flex", gap: "0.5rem", marginTop: "1rem" }}>
         <input name="title" placeholder="New task title" required />
         <button type="submit">Add Task</button>
       </Form>
@@ -75,8 +79,8 @@ function TasksPage() {
 }
 
 function SettingsPage() {
-  const data = useLoaderData<ArcRoutes["settings"]>();
-  return <main>Region: {data.region}</main>;
+  const data = useLoaderData("settings");
+  return <main>Region: <code>{data.region}</code></main>;
 }
 
 const routes = defineRoutes({
