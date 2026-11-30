@@ -1,0 +1,356 @@
+package arc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+)
+
+// UserError is an explicit user-facing action error whose message is safe to
+// return to clients with HTTP 422.
+type UserError struct {
+	Message string
+}
+
+func (e *UserError) Error() string { return e.Message }
+
+// ActionError creates an explicit user-facing error for action handlers.
+func ActionError(message string) error {
+	return &UserError{Message: message}
+}
+
+type registeredAction struct {
+	name    string
+	inType  reflect.Type
+	outType reflect.Type
+	invoke  func(ctx context.Context, r *http.Request) (any, error)
+}
+
+// Action registers a named, typed server mutation exposed at POST /_arc/action/{name}.
+func Action[In, Out any](app *App, name string, fn func(context.Context, *http.Request, In) (Out, error)) {
+	if name == "" {
+		panic("arc: action name must not be empty")
+	}
+	if _, exists := app.actionsByName[name]; exists {
+		panic("arc: duplicate action name: " + name)
+	}
+	reg := registeredAction{
+		name:    name,
+		inType:  reflect.TypeFor[In](),
+		outType: reflect.TypeFor[Out](),
+		invoke: func(ctx context.Context, r *http.Request) (any, error) {
+			var in In
+			if err := decodeActionInput(r, &in, app.maxActionBytes); err != nil {
+				return nil, err
+			}
+			return fn(ctx, r, in)
+		},
+	}
+	app.actions = append(app.actions, reg)
+	app.actionsByName[name] = reg
+}
+
+type badInputError struct {
+	err error
+}
+
+func (e badInputError) Error() string { return e.err.Error() }
+func (e badInputError) Unwrap() error { return e.err }
+
+func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	act, ok := a.actionsByName[name]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, a.maxActionBytes)
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	out, err := act.invoke(r.Context(), r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var badIn badInputError
+		if errors.As(err, &badIn) {
+			http.Error(w, "invalid action input", http.StatusBadRequest)
+			return
+		}
+		var redir *RedirectError
+		if errors.As(err, &redir) {
+			target, ok := sanitizeRelativePath(redir.URL)
+			if !ok {
+				http.Error(w, "invalid redirect target", http.StatusBadRequest)
+				return
+			}
+			a.writeActionResponse(w, r, nil, target, redir.Code)
+			return
+		}
+		var userErr *UserError
+		if errors.As(err, &userErr) {
+			if wantsNDJSON(r) {
+				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"kind":  "action",
+					"ok":    false,
+					"error": userErr.Message,
+				})
+				return
+			}
+			http.Error(w, userErr.Message, http.StatusUnprocessableEntity)
+			return
+		}
+		if wantsNDJSON(r) {
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"kind":  "action",
+				"ok":    false,
+				"error": "action failed",
+			})
+			return
+		}
+		http.Error(w, "action failed", http.StatusInternalServerError)
+		return
+	}
+
+	a.writeActionResponse(w, r, out, "", http.StatusSeeOther)
+}
+
+func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, out any, redirectTo string, status int) {
+	if !wantsNDJSON(r) {
+		target := redirectTo
+		if target == "" {
+			target = safeRefererPath(r)
+		}
+		if status == 0 {
+			status = http.StatusSeeOther
+		}
+		http.Redirect(w, r, target, status)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+
+	enc := json.NewEncoder(w)
+	frame := map[string]any{
+		"kind": "action",
+		"ok":   true,
+	}
+	if out != nil {
+		frame["data"] = out
+	}
+	if redirectTo != "" {
+		frame["redirect"] = redirectTo
+	}
+	if err := enc.Encode(frame); err != nil {
+		return
+	}
+	_ = rc.Flush()
+
+	revalPath := redirectTo
+	if revalPath == "" {
+		if candidate, ok := sanitizeRelativePath(r.Header.Get("X-Arc-Route")); ok {
+			revalPath = candidate
+		}
+	}
+	if revalPath == "" {
+		return
+	}
+
+	// Re-run active route loaders in the same HTTP response stream.
+	revalReq := r.Clone(r.Context())
+	revalReq.Method = http.MethodGet
+	parsed, err := url.ParseRequestURI(revalPath)
+	if err != nil {
+		return
+	}
+	revalReq.URL = parsed
+	revalReq.RequestURI = revalPath
+	revalReq.Body = http.NoBody
+	revalReq.ContentLength = 0
+
+	_, pattern := a.pageMux.Handler(revalReq)
+	if pattern == "" {
+		return
+	}
+	a.pageMux.ServeHTTP(w, revalReq)
+}
+
+func sanitizeRelativePath(raw string) (string, bool) {
+	if raw == "" || !strings.HasPrefix(raw, "/") {
+		return "", false
+	}
+	if strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, `/\`) {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "", false
+	}
+	return u.RequestURI(), true
+}
+
+func safeRefererPath(r *http.Request) string {
+	ref := r.Header.Get("Referer")
+	if ref == "" {
+		return "/"
+	}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return "/"
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, r.Host) {
+		return "/"
+	}
+	if p, ok := sanitizeRelativePath(u.RequestURI()); ok {
+		return p
+	}
+	return "/"
+}
+
+func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error {
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "application/json") {
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(dst); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return err
+			}
+			return badInputError{err: err}
+		}
+		return nil
+	}
+
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxMemory); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return err
+			}
+			return badInputError{err: err}
+		}
+	} else {
+		if err := r.ParseForm(); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return err
+			}
+			return badInputError{err: err}
+		}
+	}
+
+	return decodeFormValues(r.PostForm, dst)
+}
+
+func decodeFormValues(values url.Values, dst any) error {
+	v := reflect.ValueOf(dst)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return badInputError{err: fmt.Errorf("destination must be non-nil pointer")}
+	}
+	elem := v.Elem()
+	if elem.Kind() != reflect.Struct {
+		return nil
+	}
+	t := elem.Type()
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		key := jsonFieldName(field)
+		if key == "-" {
+			continue
+		}
+		if !values.Has(key) {
+			continue
+		}
+		raw := values.Get(key)
+		fv := elem.Field(i)
+		if err := assignFormScalar(fv, raw); err != nil {
+			return badInputError{err: fmt.Errorf("field %s: %w", key, err)}
+		}
+	}
+	return nil
+}
+
+func jsonFieldName(f reflect.StructField) string {
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "-"
+	}
+	if tag != "" {
+		name, _, _ := strings.Cut(tag, ",")
+		if name != "" {
+			return name
+		}
+	}
+	return f.Name
+}
+
+func assignFormScalar(fv reflect.Value, raw string) error {
+	if fv.Kind() == reflect.Pointer {
+		ptr := reflect.New(fv.Type().Elem())
+		if err := assignFormScalar(ptr.Elem(), raw); err != nil {
+			return err
+		}
+		fv.Set(ptr)
+		return nil
+	}
+	switch fv.Kind() {
+	case reflect.String:
+		fv.SetString(raw)
+	case reflect.Bool:
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			// HTML checkboxes submit "on" when checked.
+			if raw == "on" {
+				b = true
+			} else {
+				return err
+			}
+		}
+		fv.SetBool(b)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(raw, 10, fv.Type().Bits())
+		if err != nil {
+			return err
+		}
+		fv.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(raw, 10, fv.Type().Bits())
+		if err != nil {
+			return err
+		}
+		fv.SetUint(n)
+	case reflect.Float32, reflect.Float64:
+		n, err := strconv.ParseFloat(raw, fv.Type().Bits())
+		if err != nil {
+			return err
+		}
+		fv.SetFloat(n)
+	}
+	return nil
+}
