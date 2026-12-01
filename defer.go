@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"runtime/debug"
 	"sync"
@@ -47,14 +48,19 @@ type deferStream struct {
 	frames chan deferFrame
 	wg     sync.WaitGroup
 	app    *App
+	path   string // request path without the query string, for logs
 }
 
-func (a *App) newDeferStream(parent context.Context) (*deferStream, context.Context) {
-	cctx, cancel := context.WithCancel(parent)
+// routeKey holds the ID of the route whose loader received the context.
+type routeKey struct{}
+
+func (a *App) newDeferStream(r *http.Request) (*deferStream, context.Context) {
+	cctx, cancel := context.WithCancel(r.Context())
 	s := &deferStream{
 		cancel: cancel,
 		frames: make(chan deferFrame, 16),
 		app:    a,
+		path:   r.URL.Path,
 	}
 	// Store the stream-bearing context on s so nested Async calls inherit it.
 	s.ctx = context.WithValue(cctx, streamKey{}, s)
@@ -70,6 +76,7 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 	}
 	id := s.nextID.Add(1)
 	source := callerSource(2)
+	route, _ := ctx.Value(routeKey{}).(string)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -88,7 +95,7 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 
 		frame := deferFrame{Kind: "defer", ID: id, OK: err == nil}
 		if err != nil {
-			frame.Error, frame.Dev = s.reportFailure(id, source, err)
+			frame.Error, frame.Dev = s.reportFailure(id, route, source, err)
 		} else {
 			frame.Value = val
 		}
@@ -104,13 +111,14 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 // reportFailure logs a failed deferred value and returns what the client gets:
 // in dev mode the real message and the failure details, otherwise a generic
 // message only.
-func (s *deferStream) reportFailure(id int64, source string, err error) (string, *failure) {
+func (s *deferStream) reportFailure(id int64, route, source string, err error) (string, *failure) {
 	if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
 		return "deferred load failed", nil
 	}
 	f := describeFailure(err)
 	f.Source = source
-	attrs := []any{"id", id, "source", source, "error", f.Message}
+	f.Route = route
+	attrs := []any{"path", s.path, "route", route, "id", id, "source", source, "error", f.Message}
 	if f.Location != "" {
 		attrs = append(attrs, "location", f.Location)
 	}

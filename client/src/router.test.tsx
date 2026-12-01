@@ -886,3 +886,171 @@ describe("closed plan gaps", () => {
     await app.unmount();
   });
 });
+
+describe("review findings", () => {
+  test("Back then Forward while the Back request is pending keeps the current page", async () => {
+    let releaseA!: () => void;
+    const aPending = new Promise<void>((resolve) => (releaseA = resolve));
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      await aPending;
+      if (init?.signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      return ndjson({ kind: "init", url: String(input), chain: ["a"], matches: [{ id: "a", data: {} }] });
+    }) as typeof fetch;
+    window.history.replaceState(null, "", "/b");
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ a: () => <span data-testid="page">A</span>, b: () => <span data-testid="page">B</span> })}
+        initialPayload={{ url: "/b", chain: ["b"], matches: [{ id: "b", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    await act(async () => {
+      window.history.replaceState(null, "", "/a");
+      window.dispatchEvent(new win.PopStateEvent("popstate") as unknown as Event);
+    });
+    await act(async () => {
+      window.history.replaceState(null, "", "/b");
+      window.dispatchEvent(new win.PopStateEvent("popstate") as unknown as Event);
+    });
+    await act(async () => {
+      releaseA();
+    });
+    await flush();
+
+    expect(app.text("page")).toBe("B");
+    expect(window.location.pathname).toBe("/b");
+    await app.unmount();
+  });
+
+  test("a fragment with a literal percent sign keeps the destination mounted", async () => {
+    const mockFetch = (async () =>
+      ndjson({ kind: "init", url: "/b", chain: ["b"], matches: [{ id: "b", data: {} }] })) as unknown as typeof fetch;
+    function A() {
+      return <Link data-testid="go" to="/b#100%">B</Link>;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ a: A, b: () => <span data-testid="page">B</span> })}
+        initialPayload={{ url: "/a", chain: ["a"], matches: [{ id: "a", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("go");
+    expect(app.text("page")).toBe("B");
+    await app.unmount();
+  });
+
+  test("a Defer value read with use() shows its Go stack in the overlay", async () => {
+    function Value({ promise }: { promise: Promise<number> }) {
+      return <span>{use(promise)}</span>;
+    }
+    function Page() {
+      const data = useLoaderData<{ count: Promise<number> }>();
+      return (
+        <Suspense fallback={<span>loading</span>}>
+          <Value promise={data.count} />
+        </Suspense>
+      );
+    }
+    const original = console.error;
+    console.error = () => {};
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/d", chain: ["page"], matches: [{ id: "page", data: { count: { $defer: 1 } } }], dev: devInfo() }}
+        fetchImpl={(async () => manifestResponse()) as unknown as typeof fetch}
+      />
+    );
+    await act(async () => {
+      window.__ARC_PUSH__?.({
+        kind: "defer",
+        id: 1,
+        ok: false,
+        error: "panic: nil map",
+        dev: { message: "panic: nil map", source: "/app/main.go:9", stack: "goroutine 3" },
+      });
+    });
+    await waitForDevTools(".overlay pre");
+    await flush();
+    console.error = original;
+    const shadow = document.querySelector("arc-devtools")!.shadowRoot!;
+    expect(shadow.querySelector(".overlay h1")?.textContent).toBe("panic: nil map");
+    expect(shadow.querySelector(".overlay pre")?.textContent).toBe("goroutine 3");
+    await app.unmount();
+  });
+
+  test("soft navigation to an untitled page clears the previous title", async () => {
+    document.title = "A";
+    const mockFetch = (async () =>
+      ndjson({ kind: "init", url: "/b", chain: ["b"], matches: [{ id: "b", data: {} }], heads: {} })) as unknown as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ a: () => <Link data-testid="go" to="/b">B</Link>, b: () => null })}
+        initialPayload={{ url: "/a", chain: ["a"], matches: [{ id: "a", data: {} }], heads: { a: { title: "A" } } }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("go");
+    expect(document.title).toBe("");
+    await app.unmount();
+  });
+
+  test("the router reloads loader data after an arc dev rebuild, with or without the panel", async () => {
+    class FakeEventSource {
+      static CLOSED = 2;
+      static last: FakeEventSource | null = null;
+      readyState = 1;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(readonly url: string) {
+        FakeEventSource.last = this;
+      }
+      close() {
+        this.readyState = 2;
+      }
+      emit(msg: object) {
+        this.onmessage?.({ data: JSON.stringify(msg) });
+      }
+    }
+    Object.assign(globalThis, { EventSource: FakeEventSource });
+    let version = 1;
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === "/_arc/dev/manifest") return manifestResponse();
+      version++;
+      return ndjson({
+        kind: "init",
+        url: "/r",
+        chain: ["page"],
+        matches: [{ id: "page", data: { version } }],
+        dev: { ...devInfo(), generation: String(version) },
+      });
+    }) as typeof fetch;
+    function Page() {
+      return <span data-testid="version">{useLoaderData<{ version: number }>().version}</span>;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/r", chain: ["page"], matches: [{ id: "page", data: { version: 1 } }], dev: { ...devInfo(), generation: "1" } }}
+        fetchImpl={mockFetch}
+      />
+    );
+    const events = FakeEventSource.last!;
+    expect(events.url).toBe("/_arc/dev/events");
+
+    await act(async () => events.emit({ type: "hello", generation: "1" }));
+    expect(app.text("version")).toBe("1");
+
+    await act(async () => events.emit({ type: "reload" }));
+    await flush();
+    expect(app.text("version")).toBe("2");
+
+    await act(async () => events.emit({ type: "hello", generation: "5" }));
+    await flush();
+    expect(app.text("version")).toBe("3");
+
+    delete (globalThis as { EventSource?: unknown }).EventSource;
+    await app.unmount();
+  });
+});

@@ -199,7 +199,7 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 					errs[idx] = &loaderError{route: nd, err: &panicError{value: rec, stack: debug.Stack()}}
 				}
 			}()
-			data, err := nd.loader(ctx, r)
+			data, err := nd.loader(context.WithValue(ctx, routeKey{}, nd.ID), r)
 			if err != nil {
 				errs[idx] = err
 				return

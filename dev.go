@@ -152,12 +152,15 @@ func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON 
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusInternalServerError)
-	_ = devErrorTmpl.Execute(w, f)
+	_ = devErrorTmpl.Execute(w, struct {
+		failure
+		Generation string
+	}{f, a.devGeneration})
 }
 
 // devErrorTmpl renders a loader failure on a full page load in dev mode. The
 // React app is not mounted on this page, so it reloads itself when `arc dev`
-// reports a rebuilt server.
+// reports a rebuilt server, or a build newer than the one that served it.
 var devErrorTmpl = template.Must(template.New("arc-dev-error").Parse(`<!doctype html>
 <html lang="en">
 <head>
@@ -173,7 +176,7 @@ var devErrorTmpl = template.Must(template.New("arc-dev-error").Parse(`<!doctype 
   {{- if .Stack}}
   <pre>{{.Stack}}</pre>
   {{- end}}
-  <script>new EventSource("/_arc/dev/events").onmessage=function(e){if(JSON.parse(e.data).type==="reload")location.reload()};</script>
+  <script>var g={{.Generation}};new EventSource("/_arc/dev/events").onmessage=function(e){var m=JSON.parse(e.data);if(m.type==="reload"||(m.type==="hello"&&g&&m.generation!==g))location.reload()};</script>
 </body>
 </html>
 `))

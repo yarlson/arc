@@ -17,16 +17,18 @@ const defaultMaxActionBytes int64 = 1 << 20 // 1 MiB
 
 // App coordinates routes, loaders, actions, asset serving, and TypeScript generation.
 type App struct {
-	mux            *http.ServeMux
-	pageMux        *http.ServeMux
-	routes         []*Route
-	routesByID     map[string]*Route
-	actions        []registeredAction
-	actionsByName  map[string]registeredAction
-	entryJS        string
-	entryCSS       []string
-	devServerURL   string
-	devEntry       string
+	mux           *http.ServeMux
+	pageMux       *http.ServeMux
+	routes        []*Route
+	routesByID    map[string]*Route
+	actions       []registeredAction
+	actionsByName map[string]registeredAction
+	entryJS       string
+	entryCSS      []string
+	devServerURL  string
+	devEntry      string
+	// devGeneration identifies the `arc dev` build that runs this process.
+	devGeneration  string
 	maxActionBytes int64
 	csrf           *http.CrossOriginProtection
 	logger         *slog.Logger
@@ -164,7 +166,7 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 		skip = parseLoadedHeader(r.Header.Get("X-Arc-Loaded"))
 	}
 
-	stream, sctx := a.newDeferStream(r.Context())
+	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
 	res, err := runChain(sctx, r, leaf, skip)
@@ -205,7 +207,7 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 }
 
 func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf *Route) {
-	stream, sctx := a.newDeferStream(r.Context())
+	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
 	res, err := runChain(sctx, r, leaf, nil)
@@ -278,6 +280,7 @@ func (a *App) initPayload(r *http.Request, res chainResult, frame bool) map[stri
 		p["dev"] = map[string]any{
 			"timingMs":   res.timingMS,
 			"viteOrigin": a.devServerURL,
+			"generation": a.devGeneration,
 		}
 	}
 	return p
@@ -320,7 +323,7 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 	}
 
 	// Emit modulepreload on 200 OK rather than 103 Early Hints so httptest.ResponseRecorder works cleanly.
-	if a.devServerURL == "" && a.entryJS != "" {
+	if !a.devMode() && a.entryJS != "" {
 		w.Header().Add("Link", fmt.Sprintf("<%s>; rel=modulepreload", a.entryJS))
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

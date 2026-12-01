@@ -78,6 +78,6 @@ export default defineConfig({
 
 During `vite dev`, creating, changing, or deleting a `.go` file in `goDir` runs `-typegen` once per burst of saves. Test files do not trigger it. During `vite build`, `arcVite` generates fresh types first and emits `.vite/manifest.json` + hashed assets into `dist/`.
 
-In dev, `arcVite` also sets `server.origin` so that CSS asset URLs point at Vite, and redirects a browser that opens the Vite port to `goOrigin`. Typegen always builds for the machine it runs on, even when `GOOS` or `GOARCH` are set. [`arc dev` and `arc build`](dev-tools.md) run typegen themselves and set `ARC_SKIP_TYPEGEN=1`, so the plugin skips it.
+In dev, `arcVite` also sets `server.origin` so that CSS asset URLs point at Vite, lets only `goOrigin` read Vite responses (CORS), and redirects a browser that opens the Vite port to `goOrigin`. Under [`arc dev`](dev-tools.md), Vite instead runs under the base `/_arc/vite/` on the page's own origin. Typegen always builds for the machine it runs on, even when `GOOS` or `GOARCH` are set. [`arc dev` and `arc build`](dev-tools.md) run typegen themselves and set `ARC_SKIP_TYPEGEN=1`, so the plugin skips it.
 
 To check in CI that `arc.gen.ts` matches the Go types, run `go tool arc typegen -check`.

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import type { DeferFrame, TrackedPromise } from "./defer.js";
+import type { DeferError, DeferFrame, TrackedPromise } from "./defer.js";
 import { devTrace, type DevRequest } from "./devtrace.js";
 import {
   registerDevTools,
@@ -130,7 +130,8 @@ function stringifyData(value: unknown): string {
   return text && text.length > 20000 ? `${text.slice(0, 20000)}\n…` : (text ?? "undefined");
 }
 
-function useManifest(revision: number): Manifest | null {
+/** Fetches the route manifest, again for each `arc dev` build. */
+function useManifest(generation: string | undefined): Manifest | null {
   const { fetch: fetchFn } = useRouterInternals();
   const [manifest, setManifest] = useState<Manifest | null>(null);
   useEffect(() => {
@@ -144,7 +145,7 @@ function useManifest(revision: number): Manifest | null {
     return () => {
       cancelled = true;
     };
-  }, [fetchFn, revision]);
+  }, [fetchFn, generation]);
   return manifest;
 }
 
@@ -464,52 +465,19 @@ function Overlay({ error, onClose }: { error: ArcError; onClose: () => void }) {
   );
 }
 
-/** Listens to `arc dev` rebuild events. A plain `go run` server returns 404 and the stream closes. */
-function useDevEvents(onReload: () => void, onBuildError: (message: string | null) => void): void {
-  useEffect(() => {
-    if (typeof EventSource === "undefined") return;
-    const events = new EventSource("/_arc/dev/events");
-    events.onmessage = (e: MessageEvent<string>) => {
-      const msg = JSON.parse(e.data) as { type: string; message?: string };
-      if (msg.type === "reload") {
-        onBuildError(null);
-        onReload();
-      } else if (msg.type === "error") {
-        onBuildError(msg.message ?? "build failed");
-      }
-    };
-    events.onerror = () => {
-      if (events.readyState === EventSource.CLOSED) events.close();
-    };
-    return () => events.close();
-  }, [onReload, onBuildError]);
-}
-
 function ArcDevTools() {
-  const { state, revalidate, setError } = useRouterInternals();
+  const { state, dismissErrors } = useRouterInternals();
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("routes");
-  const [buildError, setBuildError] = useState<string | null>(null);
-  const [manifestRevision, setManifestRevision] = useState(0);
-  const manifest = useManifest(manifestRevision);
+  const manifest = useManifest(state.dev?.generation);
 
-  const onReload = useCallback(() => {
-    setManifestRevision((n) => n + 1);
-    void revalidate();
-  }, [revalidate]);
-  useDevEvents(onReload, setBuildError);
-
-  const overlayError: ArcError | null = buildError
-    ? { message: "Go build failed", stack: buildError }
+  const overlayError: ArcError | null = state.buildError
+    ? { message: "Go build failed", stack: state.buildError }
     : state.error;
-  const closeOverlay = useCallback(() => {
-    setBuildError(null);
-    setError(null);
-  }, [setError]);
 
   return (
     <ShadowRoot>
-      {overlayError && <Overlay error={overlayError} onClose={closeOverlay} />}
+      {overlayError && <Overlay error={overlayError} onClose={dismissErrors} />}
       {open ? (
         <div className="panel">
           <div className="tabs">
@@ -564,8 +532,9 @@ class RenderBoundary extends React.Component<RenderBoundaryProps, RenderBoundary
     return props.resetKey === state.resetKey ? null : { failed: false, resetKey: props.resetKey };
   }
 
-  componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    this.props.onError({ message: error.message, stack: info.componentStack ?? error.stack });
+  componentDidCatch(error: DeferError, info: React.ErrorInfo): void {
+    // A failed Defer[T] value read with use() carries the Go failure details.
+    this.props.onError(error.arc ? { ...error.arc } : { message: error.message, stack: info.componentStack ?? error.stack });
   }
 
   render(): React.ReactNode {

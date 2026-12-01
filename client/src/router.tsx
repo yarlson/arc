@@ -29,6 +29,8 @@ export interface ArcHead {
 export interface DevInfo {
   timingMs: Record<string, number>;
   viteOrigin: string;
+  /** The `arc dev` build that served the payload. */
+  generation?: string;
 }
 
 export interface InitPayload {
@@ -79,6 +81,8 @@ interface RouterState {
   params: Record<string, string>;
   navigating: boolean;
   error: ArcError | null;
+  /** The last `arc dev` build failure; cleared by the next successful rebuild. */
+  buildError: string | null;
   dev?: DevInfo;
   /** Metadata per route, kept for layouts that soft navigation does not reload. */
   headByID: Record<string, ArcHead>;
@@ -100,6 +104,8 @@ interface RouterContextValue {
   revalidate: () => Promise<void>;
   submitAction: <Out = unknown>(name: string, payload: unknown) => Promise<ActionResult<Out>>;
   setError: (error: ArcError | null) => void;
+  /** Clears the shown request and build errors. */
+  dismissErrors: () => void;
   fetch: typeof fetch;
 }
 
@@ -198,7 +204,8 @@ function metaTag(key: "name" | "property", value: string): () => HTMLElement {
 
 /** Updates the <head> tags that the Go shell renders, after a soft navigation. */
 function applyHead(head: ArcHead): void {
-  if (head.title) document.title = head.title;
+  // An untitled page has no <title> on a full load either.
+  document.title = head.title ?? "";
   setHeadTag('meta[name="description"]', metaTag("name", "description"), "content", head.description);
   setHeadTag(
     'link[rel="canonical"]',
@@ -256,10 +263,20 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
     params: init.params ?? {},
     navigating: false,
     error: null,
+    buildError: null,
     dev: init.dev,
     headByID: init.heads ?? {},
     revision: 0,
   };
+}
+
+/** Returns the element ID of a URL fragment; a malformed escape such as "100%" stays as written. */
+function fragmentID(hash: string): string {
+  try {
+    return decodeURIComponent(hash.slice(1));
+  } catch {
+    return hash.slice(1);
+  }
 }
 
 function deferError(frame: DeferFrame): ArcError | null {
@@ -339,6 +356,10 @@ export function ArcProvider({
     setState((prev) => ({ ...prev, error, navigating: false }));
   }, []);
 
+  const dismissErrors = useCallback(() => {
+    setState((prev) => ({ ...prev, error: null, buildError: null }));
+  }, []);
+
   const pushDefer = useCallback(
     (store: DeferStore, req: DevTrace | null, frame: DeferFrame) => {
       const deliver = (f: DeferFrame) => {
@@ -359,7 +380,7 @@ export function ArcProvider({
     const hash = pendingHashRef.current;
     if (!hash) return;
     pendingHashRef.current = "";
-    document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
+    document.getElementById(fragmentID(hash))?.scrollIntoView();
   }, [state.revision]);
 
   const trace = useCallback(
@@ -431,6 +452,7 @@ export function ArcProvider({
             params: frame.params ?? {},
             navigating: false,
             error: null,
+            buildError: prev.buildError,
             dev: frame.dev ?? prev.dev,
             headByID: { ...prev.headByID, ...frame.heads },
             revision: prev.revision + 1,
@@ -527,11 +549,43 @@ export function ArcProvider({
     [navigate]
   );
 
+  // Under `arc dev`, reload loader data after each rebuild. A page that missed
+  // the reload event (for example while offline) sees a newer generation on
+  // connect. This runs without the dev tools, which only display build errors.
+  const devMode = Boolean(state.dev);
+  useEffect(() => {
+    if (!devMode || typeof EventSource === "undefined") return;
+    const events = new EventSource("/_arc/dev/events");
+    events.onmessage = (e: MessageEvent<string>) => {
+      const msg = JSON.parse(e.data) as { type: string; message?: string; generation?: string };
+      if (msg.type === "error") {
+        setState((prev) => ({ ...prev, buildError: msg.message ?? "build failed" }));
+        return;
+      }
+      const shown = stateRef.current.dev?.generation;
+      const newer = msg.type === "hello" && Boolean(shown && msg.generation && msg.generation !== shown);
+      if (msg.type === "reload" || newer) {
+        setState((prev) => ({ ...prev, buildError: null }));
+        void revalidate();
+      }
+    };
+    // A server without `arc dev` answers 404, which closes the stream for good.
+    events.onerror = () => {
+      if (events.readyState === EventSource.CLOSED) events.close();
+    };
+    return () => events.close();
+  }, [devMode, revalidate]);
+
   useEffect(() => {
     const onPopState = () => {
       const url = window.location.pathname + window.location.search;
-      // Moving between fragments of the same page needs no server request.
-      if (url === stateRef.current.url) return;
+      // Back to the page on screen, or to another fragment of it: no request is
+      // needed, but a navigation still pending must not replace the page later.
+      if (url === stateRef.current.url) {
+        navAbortRef.current?.abort();
+        setState((prev) => (prev.navigating ? { ...prev, navigating: false } : prev));
+        return;
+      }
       void navigate(url, { fromPopState: true });
     };
     window.addEventListener("popstate", onPopState);
@@ -626,6 +680,7 @@ export function ArcProvider({
     revalidate,
     submitAction,
     setError,
+    dismissErrors,
     fetch: fetchFn,
   };
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -62,6 +63,7 @@ func (a *App) enableDevServer(origin, entryModule string) {
 		a.mux.HandleFunc("GET /_arc/dev/manifest", a.handleDevManifest)
 	}
 	a.devServerURL = origin
+	a.devGeneration = os.Getenv("ARC_DEV_GENERATION")
 	a.entryCSS = nil
 	if entryModule != "" {
 		a.devEntry = strings.TrimLeft(entryModule, "/")

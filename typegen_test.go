@@ -126,3 +126,39 @@ func TestWriteTypesRenamesGoTypesThatCollideWithFrameworkNames(t *testing.T) {
 		t.Errorf("Go type ArcPath was emitted under the framework name:\n%s", got)
 	}
 }
+
+type ArcPath2 struct {
+	Count int `json:"count"`
+}
+
+func TestWriteTypesGivesEveryGoTypeItsOwnName(t *testing.T) {
+	for _, order := range [][2]string{{"a", "b"}, {"b", "a"}} {
+		app := arc.New()
+		for _, id := range order {
+			if id == "a" {
+				arc.Page(app, "/a", "a", func(ctx context.Context, r *http.Request) (ArcPath, error) { return ArcPath{}, nil })
+			} else {
+				arc.Page(app, "/b", "b", func(ctx context.Context, r *http.Request) (ArcPath2, error) { return ArcPath2{}, nil })
+			}
+		}
+		var buf bytes.Buffer
+		if err := app.WriteTypes(&buf); err != nil {
+			t.Fatal(err)
+		}
+		got := buf.String()
+		declared := map[string]int{}
+		for line := range strings.SplitSeq(got, "\n") {
+			if name, ok := strings.CutPrefix(line, "export interface "); ok {
+				declared[strings.TrimSuffix(name, " {")]++
+			}
+		}
+		for name, n := range declared {
+			if n > 1 {
+				t.Errorf("order %v: %s declared %d times:\n%s", order, name, n, got)
+			}
+		}
+		if declared["ArcPath"] != 0 {
+			t.Errorf("order %v: a Go type took the framework name ArcPath:\n%s", order, got)
+		}
+	}
+}

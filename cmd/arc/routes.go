@@ -81,6 +81,7 @@ func defineRoutesKeys(src string) (keys []string, ok bool, err error) {
 	if err != nil {
 		return nil, true, err
 	}
+	body = stripComments(body)
 	for _, entry := range splitTopLevel(body) {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
@@ -179,4 +180,41 @@ func checkRouteParity(goIDs, clientKeys []string) error {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// stripComments removes // and /* */ comments outside string literals.
+func stripComments(src string) string {
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		switch {
+		case quote != 0:
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'' || c == '`':
+			quote = c
+			b.WriteByte(c)
+		case strings.HasPrefix(src[i:], "//"):
+			end := strings.IndexByte(src[i:], '\n')
+			if end < 0 {
+				return b.String()
+			}
+			i += end - 1
+		case strings.HasPrefix(src[i:], "/*"):
+			end := strings.Index(src[i+2:], "*/")
+			if end < 0 {
+				return b.String()
+			}
+			i += end + 3
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }

@@ -56,7 +56,7 @@ func TestSupervisorHoldsRequestsUntilTheAppStartsAndKeepsTheBrowserHost(t *testi
 		done <- result{resp, err}
 	}()
 
-	sup.setRunning(startBackend(t))
+	sup.setRunning(startBackend(t), "1")
 	res := <-done
 	if res.err != nil {
 		t.Fatal(res.err)
@@ -92,7 +92,7 @@ func TestSupervisorKeepsServingTheRunningAppAfterABuildError(t *testing.T) {
 	sup := newSupervisor()
 	front := httptest.NewServer(sup)
 	defer front.Close()
-	sup.setRunning(startBackend(t))
+	sup.setRunning(startBackend(t), "1")
 	sup.setError("syntax error")
 
 	if status, body := get(t, front.URL+"/", ""); status != http.StatusOK || !strings.HasPrefix(body, "app saw host") {
@@ -134,8 +134,11 @@ func TestEventsStreamSendsTheCurrentErrorAndLaterReloads(t *testing.T) {
 		return ""
 	}
 
-	if got := next(); got != `data: {"type":"error","message":"syntax error"}` {
+	if got := next(); got != `data: {"type":"hello"}` {
 		t.Fatalf("unexpected first event %q", got)
+	}
+	if got := next(); got != `data: {"type":"error","message":"syntax error"}` {
+		t.Fatalf("unexpected second event %q", got)
 	}
 	sup.broadcast(devEvent{Type: "reload"})
 	if got := next(); got != `data: {"type":"reload"}` {
@@ -281,19 +284,20 @@ func TestViteRequestsAreRoutedToVite(t *testing.T) {
 	sup := newSupervisor()
 	sup.vite, _ = url.Parse(vite.URL)
 	appURL, _ := url.Parse(app.URL)
-	sup.setRunning(appURL)
+	sup.setRunning(appURL, "1")
 	front := httptest.NewServer(sup)
 	defer front.Close()
 
 	for path, want := range map[string]string{
-		"/@vite/client":                 "vite",
-		"/@react-refresh":               "vite",
-		"/src/main.tsx":                 "vite",
-		"/node_modules/.vite/deps/x.js": "vite",
-		"/__open-in-editor?file=a.go:1": "vite",
-		"/":                             "app",
-		"/projects/1/tasks":             "app",
-		"/_arc/action/tasks.create":     "app",
+		"/_arc/vite/@vite/client":                 "vite",
+		"/_arc/vite/@react-refresh":               "vite",
+		"/_arc/vite/frontend/main.tsx":            "vite",
+		"/_arc/vite/node_modules/.vite/deps/x.js": "vite",
+		"/_arc/vite/__open-in-editor?file=a.go:1": "vite",
+		"/":                         "app",
+		"/src/main.tsx":             "app",
+		"/projects/1/tasks":         "app",
+		"/_arc/action/tasks.create": "app",
 	} {
 		if _, body := get(t, front.URL+path, ""); body != want {
 			t.Errorf("%s: expected %s, got %q", path, want, body)
@@ -348,5 +352,77 @@ func TestNewProjectBuildsAndGeneratesTypes(t *testing.T) {
 	keys, _, err := defineRoutesKeys(string(src))
 	if err != nil || checkRouteParity(goRouteIDs(types), keys) != nil {
 		t.Fatalf("scaffold routes do not match: keys=%v err=%v", keys, err)
+	}
+}
+
+func TestUnavailablePageReloadsWhenANewerBuildIsRunning(t *testing.T) {
+	sup := newSupervisor()
+	sup.setRunning(startBackend(t), "3")
+	sup.setStopped()
+	sup.setError("./main.go:3: syntax error")
+	front := httptest.NewServer(sup)
+	defer front.Close()
+
+	_, body := get(t, front.URL+"/", "text/html")
+	if !strings.Contains(body, `var g="3"`) {
+		t.Fatalf("expected the page to carry build generation 3:\n%s", body)
+	}
+
+	sup.setRunning(startBackend(t), "4")
+	resp, err := http.Get(front.URL + "/_arc/dev/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	lines := bufio.NewScanner(resp.Body)
+	for lines.Scan() {
+		if line := lines.Text(); strings.HasPrefix(line, "data: ") {
+			if line != `data: {"type":"hello","generation":"4"}` {
+				t.Fatalf("expected the hello event to report generation 4, got %q", line)
+			}
+			return
+		}
+	}
+	t.Fatalf("event stream ended: %v", lines.Err())
+}
+
+func TestDefineRoutesKeysIgnoresComments(t *testing.T) {
+	src := `defineRoutes({
+  // the shell, with a comma, in the comment
+  root: Root,
+  /* tasks: Old, */ tasks: Tasks,
+  settings: () => <a href="http://x/y">s</a>,
+})`
+	keys, ok, err := defineRoutesKeys(src)
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if want := []string{"root", "tasks", "settings"}; !slices.Equal(keys, want) {
+		t.Fatalf("expected %v, got %v", want, keys)
+	}
+}
+
+func TestNewRejectsInvalidModulePaths(t *testing.T) {
+	for _, path := range []string{"my app", "", "a//b", "../x", "-x", "x/./y"} {
+		if checkModulePath(path) == nil {
+			t.Errorf("expected %q to be rejected", path)
+		}
+	}
+	for _, path := range []string{"hello", "example.com/team/my-app", "github.com/a_b/c.v2"} {
+		if err := checkModulePath(path); err != nil {
+			t.Errorf("expected %q to be accepted, got %v", path, err)
+		}
+	}
+
+	dir := filepath.Join(t.TempDir(), "my app")
+	err := runNew(t.Context(), []string{dir})
+	if err == nil || !strings.Contains(err.Error(), "-module") {
+		t.Fatalf("expected an error that suggests -module, got %v", err)
+	}
+	if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no files to be written, stat: %v", statErr)
+	}
+	if got := npmPackageName("My App"); got != "my-app-web" {
+		t.Fatalf("npmPackageName(%q) = %q, want %q", "My App", got, "my-app-web")
 	}
 }

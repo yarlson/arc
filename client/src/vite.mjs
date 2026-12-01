@@ -3,6 +3,10 @@ import path from "node:path";
 
 const TYPEGEN_DEBOUNCE_MS = 100;
 
+// Vite's base path under `arc dev`. The arc dev proxy sends every request
+// under it to Vite, so app routes and Vite modules never collide.
+const SUPERVISED_BASE = "/_arc/vite/";
+
 function runTypegen(goDir, outPath) {
   return new Promise((resolve, reject) => {
     // Typegen executes the app, so it must build for this machine even when
@@ -48,7 +52,7 @@ export function arcVite(options = {}) {
   };
 
   const devtools = options.devtools ?? true;
-  // Set by `arc dev`: the browser loads everything, Vite modules included, from this origin.
+  // Set by `arc dev`, which serves the app and Vite (under SUPERVISED_BASE) on this origin.
   const publicOrigin = process.env.ARC_PUBLIC_ORIGIN;
   let serving = false;
   let entryID = "";
@@ -58,8 +62,25 @@ export function arcVite(options = {}) {
     config(userConfig, env) {
       serving = env.command === "serve";
       const port = userConfig.server?.port ?? 5173;
-      const origin = publicOrigin ?? `http://localhost:${port}`;
+      // Standalone, Go serves pages and the browser loads modules from Vite's
+      // own origin. Under `arc dev`, everything is same-origin and relative.
+      const server = publicOrigin
+        ? {
+            cors: false,
+            hmr: { clientPort: Number(new URL(publicOrigin).port) || 80 },
+          }
+        : {
+            // Only the Go page may read Vite responses, including /_arc proxied
+            // to Go: dev mode answers carry source paths and error details.
+            cors: { origin: goOrigin },
+            // Asset URLs in CSS must point at Vite, not at the Go page.
+            ...(userConfig.server?.origin ? {} : { origin: `http://localhost:${port}` }),
+            proxy: {
+              "/_arc": goOrigin,
+            },
+          };
       return {
+        ...(serving && publicOrigin ? { base: SUPERVISED_BASE } : {}),
         build: {
           manifest: true,
           outDir,
@@ -67,15 +88,7 @@ export function arcVite(options = {}) {
             input: entry,
           },
         },
-        server: {
-          cors: true,
-          // Pages are served by Go, so asset URLs in CSS must point at Vite.
-          ...(userConfig.server?.origin ? {} : { origin }),
-          ...(publicOrigin ? { hmr: { clientPort: Number(new URL(publicOrigin).port) || 80 } } : {}),
-          proxy: {
-            "/_arc": goOrigin,
-          },
-        },
+        server,
         // The dev tools import is added at serve time; pre-bundle it with the
         // other dependencies so Vite does not reload the page to optimize it.
         ...(serving && devtools ? { optimizeDeps: { include: ["@yarlson/arc/devtools"] } } : {}),

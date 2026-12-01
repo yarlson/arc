@@ -84,6 +84,9 @@ func runDev(ctx context.Context, args []string) error {
 	}()
 
 	publicOrigin := "http://localhost:" + portOf(ln.Addr())
+	// The app loads Vite modules from this path on its own origin, so pages
+	// also work from another device when -addr binds a LAN interface.
+	const viteBase = "/_arc/vite"
 	viteOut := &prefixWriter{mu: &outMu, w: os.Stderr, prefix: "[vite] "}
 	if err := startVite(ctx, cancel, p, *vitePort, publicOrigin, viteOut); err != nil {
 		return err
@@ -93,7 +96,7 @@ func runDev(ctx context.Context, args []string) error {
 		project:   p,
 		sup:       sup,
 		workDir:   workDir,
-		devOrigin: publicOrigin,
+		devOrigin: viteBase,
 		appOut:    &prefixWriter{mu: &outMu, w: os.Stderr, prefix: "[go]   "},
 		log:       logger,
 	}
@@ -226,7 +229,7 @@ type devServer struct {
 	project
 	sup     *supervisor
 	workDir string
-	// devOrigin is the public origin; the app loads Vite modules through it.
+	// devOrigin is the -dev value for the app: the same-origin Vite base path.
 	devOrigin string
 	appOut    io.Writer
 	log       *log.Logger
@@ -238,6 +241,7 @@ func (d *devServer) rebuild(ctx context.Context) {
 	start := time.Now()
 	d.sup.broadcast(devEvent{Type: "building"})
 	d.builds++
+	generation := strconv.Itoa(d.builds)
 	binary := filepath.Join(d.workDir, exeName("app-"+strconv.Itoa(d.builds)))
 	if err := buildHostApp(ctx, d.pkg, binary); err != nil {
 		d.fail(ctx, err)
@@ -263,14 +267,14 @@ func (d *devServer) rebuild(ctx context.Context) {
 	if previous != nil {
 		_ = os.Remove(previous.binary)
 	}
-	app, err := d.startApp(ctx, binary)
+	app, err := d.startApp(ctx, binary, generation)
 	if err != nil {
 		_ = os.Remove(binary)
 		d.fail(ctx, err)
 		return
 	}
 	d.app = app
-	d.sup.setRunning(app.url)
+	d.sup.setRunning(app.url, generation)
 	d.sup.broadcast(devEvent{Type: "reload"})
 	d.log.Printf("app ready in %s", time.Since(start).Round(time.Millisecond))
 }
@@ -291,12 +295,13 @@ func (d *devServer) stopApp() {
 	}
 }
 
-func (d *devServer) startApp(ctx context.Context, binary string) (*appProcess, error) {
+func (d *devServer) startApp(ctx context.Context, binary, generation string) (*appProcess, error) {
 	addr, err := freeLoopbackAddr()
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(binary, "-addr", addr, "-dev", d.devOrigin)
+	cmd.Env = append(os.Environ(), "ARC_DEV_GENERATION="+generation)
 	cmd.Stdout = d.appOut
 	cmd.Stderr = d.appOut
 	if err := cmd.Start(); err != nil {
@@ -383,16 +388,21 @@ func (p *appProcess) stop() {
 type devEvent struct {
 	Type    string `json:"type"`
 	Message string `json:"message,omitempty"`
+	// Generation identifies the running build. Pages compare it with the
+	// build that served them, so a reload missed while offline still happens.
+	Generation string `json:"generation,omitempty"`
 }
 
 // supervisor is the HTTP handler the browser talks to. It forwards requests to
 // the current app process, holds them while the app restarts, and streams
 // rebuild events to the browser on /_arc/dev/events.
 type supervisor struct {
-	mu       sync.Mutex
-	running  bool
-	target   *url.URL
-	buildErr string
+	mu      sync.Mutex
+	running bool
+	target  *url.URL
+	// generation identifies the build of the running app; "" before the first start.
+	generation string
+	buildErr   string
 	// changed is closed and replaced on every state change, to wake parked requests.
 	changed     chan struct{}
 	subscribers map[chan devEvent]struct{}
@@ -418,10 +428,11 @@ func (s *supervisor) update(fn func()) {
 	s.changed = make(chan struct{})
 }
 
-func (s *supervisor) setRunning(target *url.URL) {
+func (s *supervisor) setRunning(target *url.URL, generation string) {
 	s.update(func() {
 		s.running = true
 		s.target = target
+		s.generation = generation
 		s.buildErr = ""
 	})
 }
@@ -458,38 +469,28 @@ func (s *supervisor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.vite != nil && isViteRequest(r) {
-		forward(w, r, s.vite)
+		s.forward(w, r, s.vite)
 		return
 	}
 	target, failure := s.waitForApp(r.Context())
 	if target == nil {
-		writeUnavailable(w, r, failure)
+		s.writeUnavailable(w, r, failure)
 		return
 	}
-	forward(w, r, target)
+	s.forward(w, r, target)
 }
 
-// vitePathPrefixes are the URL paths the Vite dev server answers for an app
-// whose Vite root is the frontend directory.
-var vitePathPrefixes = []string{
-	"/@vite/", "/@react-refresh", "/@id/", "/@fs/", "/@vite-plugin-",
-	"/src/", "/node_modules/", "/__open-in-editor",
-}
+// vitePrefix is the Vite base path under `arc dev` (see arcVite). Every Vite
+// URL, including the entry module and the HMR websocket, starts with it.
+const vitePrefix = "/_arc/vite/"
 
 func isViteRequest(r *http.Request) bool {
-	if strings.Contains(r.Header.Get("Sec-WebSocket-Protocol"), "vite-hmr") {
-		return true
-	}
-	for _, prefix := range vitePathPrefixes {
-		if strings.HasPrefix(r.URL.Path, prefix) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(r.URL.Path, vitePrefix) ||
+		strings.Contains(r.Header.Get("Sec-WebSocket-Protocol"), "vite-hmr")
 }
 
 // forward proxies r to target, including websocket upgrades and streamed responses.
-func forward(w http.ResponseWriter, r *http.Request, target *url.URL) {
+func (s *supervisor) forward(w http.ResponseWriter, r *http.Request, target *url.URL) {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
@@ -498,7 +499,7 @@ func forward(w http.ResponseWriter, r *http.Request, target *url.URL) {
 		},
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			writeUnavailable(w, r, "proxy error: "+err.Error())
+			s.writeUnavailable(w, r, "proxy error: "+err.Error())
 		},
 	}
 	proxy.ServeHTTP(w, r)
@@ -532,7 +533,7 @@ func (s *supervisor) serveEvents(w http.ResponseWriter, r *http.Request) {
 	events := make(chan devEvent, eventBufferSize)
 	s.mu.Lock()
 	s.subscribers[events] = struct{}{}
-	buildErr := s.buildErr
+	buildErr, generation := s.buildErr, s.generation
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -546,8 +547,13 @@ func (s *supervisor) serveEvents(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(w, "retry: 1000\n\n"); err != nil {
 		return
 	}
+	if err := writeEvent(w, devEvent{Type: "hello", Generation: generation}); err != nil {
+		return
+	}
 	if buildErr != "" {
-		writeEvent(w, devEvent{Type: "error", Message: buildErr})
+		if err := writeEvent(w, devEvent{Type: "error", Message: buildErr}); err != nil {
+			return
+		}
 	}
 	if err := rc.Flush(); err != nil {
 		return
@@ -578,7 +584,7 @@ func writeEvent(w io.Writer, ev devEvent) error {
 
 // writeUnavailable answers a request that no app can serve. Soft navigations
 // and actions get an NDJSON error frame that the dev overlay shows.
-func writeUnavailable(w http.ResponseWriter, r *http.Request, msg string) {
+func (s *supervisor) writeUnavailable(w http.ResponseWriter, r *http.Request, msg string) {
 	if strings.Contains(r.Header.Get("Accept"), "application/x-ndjson") {
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -590,7 +596,10 @@ func writeUnavailable(w http.ResponseWriter, r *http.Request, msg string) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusServiceUnavailable)
-	_ = unavailableTmpl.Execute(w, msg)
+	s.mu.Lock()
+	generation := s.generation
+	s.mu.Unlock()
+	_ = unavailableTmpl.Execute(w, struct{ Message, Generation string }{msg, generation})
 }
 
 var unavailableTmpl = template.Must(template.New("arc-dev-unavailable").Parse(`<!doctype html>
@@ -602,9 +611,9 @@ var unavailableTmpl = template.Must(template.New("arc-dev-unavailable").Parse(`<
 </head>
 <body>
   <h1>arc dev: app unavailable</h1>
-  <pre>{{.}}</pre>
+  <pre>{{.Message}}</pre>
   <p>Fix the error and save. This page reloads when the app starts.</p>
-  <script>new EventSource("/_arc/dev/events").onmessage=function(e){if(JSON.parse(e.data).type==="reload")location.reload()};</script>
+  <script>var g={{.Generation}};new EventSource("/_arc/dev/events").onmessage=function(e){var m=JSON.parse(e.data);if(m.type==="reload"||(m.type==="hello"&&m.generation&&m.generation!==g))location.reload()};</script>
 </body>
 </html>
 `))

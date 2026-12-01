@@ -35,7 +35,7 @@ func newApp() *arc.App {
 	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Meta(func(struct{}) arc.Head {
-		return arc.Head{Title: "[[.Name]]"}
+		return arc.Head{Title: [[printf "%q" .Name]]}
 	}))
 
 	arc.Page(app, "/{$}", "home", func(ctx context.Context, r *http.Request) (HomeData, error) {

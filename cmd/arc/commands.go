@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -52,15 +53,29 @@ func runBuild(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("arc build", flag.ContinueOnError)
 	p.registerFlags(fs)
 	output := fs.String("o", "", "output binary (default bin/<package directory name>)")
+	// GOOS=linux go tool arc build would build the arc tool itself for Linux,
+	// so the target is set with flags instead.
+	goos := fs.String("goos", "", "target operating system of the final binary (default: $GOOS or this machine)")
+	goarch := fs.String("goarch", "", "target architecture of the final binary (default: $GOARCH or this machine)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	target := []string{"CGO_ENABLED=0"}
+	if *goos != "" {
+		target = append(target, "GOOS="+*goos)
+	}
+	if *goarch != "" {
+		target = append(target, "GOARCH="+*goarch)
 	}
 	if *output == "" {
 		abs, err := filepath.Abs(p.pkg)
 		if err != nil {
 			return err
 		}
-		*output = filepath.Join("bin", exeName(filepath.Base(abs)))
+		*output = filepath.Join("bin", filepath.Base(abs))
+		if *goos == "windows" || (*goos == "" && runtime.GOOS == "windows") {
+			*output += ".exe"
+		}
 	}
 
 	types, err := buildTypes(ctx, p)
@@ -103,7 +118,7 @@ func runBuild(ctx context.Context, args []string) error {
 		fmt.Printf("skipped typecheck: %s has no tsconfig.json\n", p.web)
 	}
 
-	if err := buildApp(ctx, p.pkg, *output, "CGO_ENABLED=0"); err != nil {
+	if err := buildApp(ctx, p.pkg, *output, target...); err != nil {
 		return err
 	}
 	fmt.Printf("built %s\n", *output)

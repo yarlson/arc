@@ -18,10 +18,10 @@ var (
 )
 
 type tsEmitter struct {
-	named    map[reflect.Type]string
-	usedName map[string]int
-	order    []reflect.Type
-	defs     map[reflect.Type]string
+	named map[reflect.Type]string
+	taken map[string]bool // every TypeScript name declared or reserved so far
+	order []reflect.Type
+	defs  map[reflect.Type]string
 }
 
 // reservedTSNames are the names WriteTypes declares itself. Go types with
@@ -30,12 +30,12 @@ var reservedTSNames = []string{"ArcRoutes", "ArcActions", "ArcParams", "ArcPath"
 
 func newTSEmitter() *tsEmitter {
 	e := &tsEmitter{
-		named:    make(map[reflect.Type]string),
-		usedName: make(map[string]int),
-		defs:     make(map[reflect.Type]string),
+		named: make(map[reflect.Type]string),
+		taken: make(map[string]bool),
+		defs:  make(map[reflect.Type]string),
 	}
 	for _, name := range reservedTSNames {
-		e.usedName[name] = 1
+		e.taken[name] = true
 	}
 	return e
 }
@@ -102,13 +102,15 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 	}
 }
 
+// allocateName returns base, or base2, base3, ... if base is taken. It checks
+// every candidate, so Go types named ArcPath and ArcPath2 never share a name.
 func (e *tsEmitter) allocateName(base string) string {
-	n := e.usedName[base]
-	e.usedName[base] = n + 1
-	if n == 0 {
-		return base
+	name := base
+	for n := 2; e.taken[name]; n++ {
+		name = fmt.Sprintf("%s%d", base, n)
 	}
-	return fmt.Sprintf("%s%d", base, n+1)
+	e.taken[name] = true
+	return name
 }
 
 func (e *tsEmitter) structBody(t reflect.Type) string {

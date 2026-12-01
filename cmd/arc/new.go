@@ -43,6 +43,9 @@ func runNew(_ context.Context, args []string) error {
 	if *module == "" {
 		*module = name
 	}
+	if err := checkModulePath(*module); err != nil {
+		return fmt.Errorf("module path %q: %w; choose one with -module", *module, err)
+	}
 	if err := createProject(dir, name, *module); err != nil {
 		return err
 	}
@@ -65,7 +68,7 @@ func createProject(dir, name, module string) error {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	data := map[string]string{"Name": name, "Module": module}
+	data := map[string]string{"Name": name, "Module": module, "Package": npmPackageName(name)}
 	err := fs.WalkDir(projectTemplate, "template", func(p string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
@@ -101,4 +104,44 @@ func writeFile(path string, data []byte) error {
 		return err
 	}
 	return os.WriteFile(path, data, 0o644)
+}
+
+// checkModulePath rejects module paths that go.mod cannot declare: empty
+// elements, "." or "..", and characters outside letters, digits, and "-._~".
+func checkModulePath(path string) error {
+	if path == "" {
+		return errors.New("is empty")
+	}
+	for elem := range strings.SplitSeq(path, "/") {
+		if elem == "" || elem == "." || elem == ".." {
+			return errors.New("has an empty, \".\", or \"..\" element")
+		}
+		if elem[0] == '-' {
+			return errors.New("has an element that starts with \"-\"")
+		}
+		for _, r := range elem {
+			ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-._~", r)
+			if !ok {
+				return fmt.Errorf("contains %q", r)
+			}
+		}
+	}
+	return nil
+}
+
+// npmPackageName turns a directory name into a valid npm package name for web/package.json.
+func npmPackageName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('-')
+		}
+	}
+	pkg := strings.TrimLeft(b.String(), "._-")
+	if pkg == "" {
+		pkg = "app"
+	}
+	return pkg + "-web"
 }

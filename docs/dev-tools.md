@@ -15,7 +15,7 @@ go get -tool github.com/yarlson/arc/cmd/arc
 go tool arc dev
 ```
 
-`arc new <dir>` writes `main.go`, `go.mod`, `.gitignore`, and a `web/` frontend with Vite, React 19, a typed page, and an action. It refuses a directory that is not empty. Set the module path with `-module`.
+`arc new <dir>` writes `main.go`, `go.mod`, `.gitignore`, and a `web/` frontend with Vite, React 19, a typed page, and an action. It refuses a directory that is not empty. The Go module path defaults to the directory name; if that name is not a valid module path, for example because it contains a space, `arc new` stops and asks for `-module`.
 
 ## Run the app: `App.Run`
 
@@ -24,7 +24,7 @@ go tool arc dev
 | Flag | Environment | Meaning |
 | :--- | :--- | :--- |
 | `-addr` | `ARC_ADDR` | listen address instead of `addr` |
-| `-dev` | `ARC_DEV_ORIGIN` | Vite origin; turns on dev mode, like `arc.WithDevServer` |
+| `-dev` | `ARC_DEV_ORIGIN` | Vite origin, or a base path on the page's own origin such as `/_arc/vite`; turns on dev mode, like `arc.WithDevServer` |
 | `-typegen` | `ARC_TYPEGEN` | write TypeScript types to the path and return |
 
 ```go
@@ -43,15 +43,10 @@ func main() {
 
 1. Starts Vite from `web/node_modules/.bin/vite` on the loopback port `-vite-port` (default `5173`).
 2. Builds your app, runs `-typegen`, and writes `web/src/arc.gen.ts` only when its content changes.
-3. Starts the app on a free loopback port with `-dev <public origin>`, and serves it on `-addr` (default `127.0.0.1:8080`). Open that address in the browser.
+3. Starts the app on a free loopback port with `-dev /_arc/vite`, and serves it on `-addr` (default `127.0.0.1:8080`). Open that address in the browser.
 4. Polls the module for changed `.go`, `go.mod`, and `go.sum` files (tests excluded), then rebuilds and restarts.
 
-The proxy on `-addr` sends these requests to Vite and all others to the app:
-
-- paths under `/@vite/`, `/@react-refresh`, `/@id/`, `/@fs/`, `/@vite-plugin-`, `/src/`, `/node_modules/`, and `/__open-in-editor`
-- the HMR websocket (`Sec-WebSocket-Protocol: vite-hmr`)
-
-So app routes must not start with `/src/` or `/node_modules/`. Files in Vite's `public/` directory are not served; Go does not serve them in production either.
+Under `arc dev`, `arcVite` sets Vite's base to `/_arc/vite/`. The proxy on `-addr` sends every request under `/_arc/vite/`, and the HMR websocket, to Vite, and all other requests to the app. Module URLs are relative to the page's origin, so a page opened from another device works when `-addr` binds a LAN interface, and an entry module outside `src/` works too. Files in Vite's `public/` directory are not served; Go does not serve them in production either.
 
 While the app restarts, the proxy holds incoming requests and sends them on when the new process listens, so the browser never sees a refused connection. After each restart, the browser reloads every loader for the current URL. Component state, such as open drawers, scroll position, and typed form input, stays in place.
 
@@ -65,6 +60,8 @@ If the build fails, the old process keeps serving and the error overlay shows th
 | `-addr` | `127.0.0.1:8080` | address the browser connects to. Dev mode sends error details and the route manifest to any client, so bind other interfaces only on a trusted network. |
 | `-vite-port` | `5173` | loopback port of the Vite dev server; the browser reaches Vite through `-addr` |
 
+Do not set `GOOS` for `go tool arc build`: `go tool` would build the arc command itself for that target. Use `-goos` and `-goarch`.
+
 `arc dev` and `arc build` run typegen themselves and set `ARC_SKIP_TYPEGEN=1`, so the `arcVite` plugin does not run it again.
 
 ## Other commands
@@ -73,7 +70,7 @@ If the build fails, the old process keeps serving and the error overlay shows th
 go tool arc typegen          # regenerate arc.gen.ts
 go tool arc typegen -check   # exit 1 if arc.gen.ts is out of date (for CI)
 go tool arc build            # typegen, vite build, tsc --noEmit, CGO_ENABLED=0 go build -o bin/<name>
-GOOS=linux GOARCH=amd64 go tool arc build   # typegen runs on this machine; only the final binary targets Linux
+go tool arc build -goos linux -goarch amd64   # typegen runs on this machine; only the final binary targets Linux
 go tool arc doctor           # check Go version, frontend install, dist/, generated types, and defineRoutes
 ```
 
@@ -93,13 +90,13 @@ All commands accept `-pkg`, `-web`, and `-typegen-out`.
 
 ## Server logs
 
-Every app, in dev and production, logs loader errors and panics, `Defer[T]` failures, and action failures with the request path (without the query string), the route or action, its registration `file:line`, and for panics the panic location and stack trace. The default logger is `slog.Default()`. Pass your own with `arc.WithLogger(logger)`.
+Every app, in dev and production, logs loader errors and panics, `Defer[T]` failures, and action failures with the request path (without the query string), the route or action, the registration `file:line` of the route, action, or `arc.Async` call, and for panics the panic location and stack trace. The default logger is `slog.Default()`. Pass your own with `arc.WithLogger(logger)`.
 
 An action that panics now returns HTTP 500 like an action that returns an error, instead of closing the connection.
 
 ## Dev tools and error overlay
 
-The dev tools live in `@yarlson/arc/devtools`. In `vite dev`, the `arcVite` plugin adds `import "@yarlson/arc/devtools"` to your entry module. `vite build` never adds it, so production bundles contain no dev tools code. Turn this off with `arcVite({ devtools: false })`. Without the plugin, add the import yourself:
+The dev tools live in `@yarlson/arc/devtools`. In `vite dev`, the `arcVite` plugin adds `import "@yarlson/arc/devtools"` to your entry module. `vite build` never adds it, so production bundles contain no dev tools code. Turn this off with `arcVite({ devtools: false })`; loader data still reloads after each `arc dev` rebuild, because `ArcProvider` handles that itself. Without the plugin, add the import yourself:
 
 ```ts
 if (import.meta.env.DEV) import("@yarlson/arc/devtools");

@@ -321,3 +321,44 @@ func TestRunWritesTypesWhenARCTypegenIsSet(t *testing.T) {
 		t.Fatalf("unexpected generated types:\n%s", got)
 	}
 }
+
+func TestDeferredFailureLogNamesRequestPathAndRoute(t *testing.T) {
+	var logs bytes.Buffer
+	app := newFailingApp(arc.WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))
+	serveNDJSON(t, app, "GET", "/slow?token=secret")
+
+	got := logs.String()
+	if !strings.Contains(got, "path=/slow route=slow") || strings.Contains(got, "token=secret") {
+		t.Fatalf("expected path and route without the query in the deferred failure log:\n%s", got)
+	}
+}
+
+func TestDevModeServesSameOriginModulesAndBuildGeneration(t *testing.T) {
+	t.Setenv("ARC_DEV_GENERATION", "7")
+	app := arc.New(arc.WithDevServer("/_arc/vite", "frontend/main.tsx"), arc.WithLogger(slog.New(slog.DiscardHandler)))
+	arc.Page(app, "/", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		return struct{}{}, errors.New("broken")
+	})
+
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com/", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`src="/_arc/vite/@vite/client"`,
+		`src="/_arc/vite/frontend/main.tsx"`,
+		`"generation":"7"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s in:\n%s", want, body)
+		}
+	}
+
+	rec = httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com/boom", nil))
+	if !strings.Contains(rec.Body.String(), `var g="7"`) {
+		t.Errorf("expected the error page to carry the build generation:\n%s", rec.Body.String())
+	}
+}
