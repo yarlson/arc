@@ -64,7 +64,7 @@ func TestTasksExampleEndToEndHTTPFlows(t *testing.T) {
 	}
 
 	// 4. Same-origin action revalidates tasks & deferred stats in 1 round-trip
-	actReq, _ := http.NewRequest("POST", srv.URL+"/_arc/action/tasks.create", strings.NewReader(`{"title":"Ship E2E"}`))
+	actReq, _ := http.NewRequest("POST", srv.URL+"/_arc/action/tasks.create", strings.NewReader(`{"projectId":"demo","title":"Ship E2E"}`))
 	actReq.Header.Set("Content-Type", "application/json")
 	actReq.Header.Set("Accept", "application/x-ndjson")
 	actReq.Header.Set("Sec-Fetch-Site", "same-origin")

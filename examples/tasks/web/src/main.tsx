@@ -1,86 +1,164 @@
-import React, { Suspense, use, useState } from "react";
+import { Suspense, use, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArcProvider,
-  Form,
-  Link,
   Outlet,
   createTypedHooks,
   defineRoutes,
   useNavigation,
+  useParams,
 } from "@yarlson/arc";
-import type { ArcActions, ArcRoutes, Stats } from "./arc.gen";
+import type { ArcActions, ArcParams, ArcPath, ArcRoutes, Stats } from "./arc.gen";
+import "./styles.css";
 
-const { useLoaderData } = createTypedHooks<ArcRoutes, ArcActions>();
+const { useLoaderData, Link, Form } = createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
 
 function RootLayout() {
   const data = useLoaderData("root");
   const { navigating } = useNavigation();
+  const { id: activeProject } = useParams();
+  // Layout state: it survives soft navigation between projects and pages.
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   return (
-    <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 720, margin: "2rem auto", padding: "0 1rem" }}>
-      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid #e5e7eb", paddingBottom: "0.75rem" }}>
-        <div>
-          <strong>Arc Tasks</strong> — {data.user} {navigating ? "(loading...)" : ""}
-        </div>
-        <button onClick={() => setSidebarOpen((v) => !v)}>
-          Sidebar: {sidebarOpen ? "open" : "closed"}
+    <div className={`shell ${sidebarOpen ? "" : "shell--collapsed"}`}>
+      <header className="topbar">
+        <button
+          className="icon-button"
+          onClick={() => setSidebarOpen((open) => !open)}
+          aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+          aria-expanded={sidebarOpen}
+        >
+          ☰
         </button>
+        <span className="brand">Arc Tasks</span>
+        <span className={`spinner ${navigating ? "spinner--on" : ""}`} aria-hidden />
+        <span className="user">{data.user}</span>
       </header>
-      <Outlet />
+      {sidebarOpen && (
+        <nav className="sidebar" aria-label="Projects">
+          <div className="sidebar__title">Projects</div>
+          {data.projects.map((p) => (
+            <Link
+              key={p.id}
+              to={`/projects/${p.id}/tasks`}
+              className={`sidebar__link ${p.id === activeProject ? "sidebar__link--active" : ""}`}
+            >
+              {p.name}
+            </Link>
+          ))}
+        </nav>
+      )}
+      <main className="content">
+        <Outlet />
+      </main>
     </div>
   );
 }
 
 function ProjectLayout() {
   const data = useLoaderData("project");
+  const { url } = useNavigation();
+  const tab = (path: ArcPath, label: string) => (
+    <Link to={path} className={`tab ${url === path ? "tab--active" : ""}`}>
+      {label}
+    </Link>
+  );
   return (
     <section>
-      <h1>{data.name}</h1>
-      <nav style={{ display: "flex", gap: "1rem", marginBottom: "1rem" }}>
-        <Link to={`/projects/${data.id}/tasks`}>Tasks</Link>
-        <Link to={`/projects/${data.id}/settings`}>Settings</Link>
-      </nav>
+      <h1 className="title">{data.name}</h1>
+      <div className="tabs">
+        {tab(`/projects/${data.id}/tasks`, "Tasks")}
+        {tab(`/projects/${data.id}/settings`, "Settings")}
+      </div>
       <Outlet />
     </section>
   );
 }
 
-function StatsBadge({ promise }: { promise: Promise<Stats> }) {
+function Progress({ promise }: { promise: Promise<Stats> }) {
   const stats = use(promise);
+  const percent = stats.total === 0 ? 0 : Math.round((stats.completed / stats.total) * 100);
   return (
-    <p>
-      Completed: <strong>{stats.completed} / {stats.total}</strong>
-    </p>
+    <div className="progress">
+      <div className="progress__bar">
+        <div className="progress__fill" style={{ width: `${percent}%` }} />
+      </div>
+      <span className="progress__label">
+        {stats.completed} of {stats.total} done
+      </span>
+    </div>
   );
 }
 
 function TasksPage() {
   const data = useLoaderData("tasks");
+  const { id: projectId } = useParams("tasks");
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
   return (
-    <main>
-      <ul>
-        {data.tasks.map((t) => (
-          <li key={t.id}>
-            {t.done ? "[x]" : "[ ]"} {t.title}
-          </li>
-        ))}
-      </ul>
-      <Suspense fallback={<p>Loading stats...</p>}>
-        <StatsBadge promise={data.stats} />
+    <div className="card">
+      <Suspense fallback={<div className="progress progress--loading">Counting tasks…</div>}>
+        <Progress promise={data.stats} />
       </Suspense>
-      <Form action="tasks.create" style={{ display: "flex", gap: "0.5rem", marginTop: "1rem" }}>
-        <input name="title" placeholder="New task title" required />
-        <button type="submit">Add Task</button>
+
+      {data.tasks.length === 0 ? (
+        <p className="empty">No tasks yet. Add the first one below.</p>
+      ) : (
+        <ul className="tasks">
+          {data.tasks.map((t) => (
+            <li key={t.id} className={`task ${t.done ? "task--done" : ""}`}>
+              <Form action="tasks.toggle" className="task__toggle">
+                <input type="hidden" name="projectId" value={projectId} />
+                <input type="hidden" name="taskId" value={t.id} />
+                <button className="checkbox" aria-label={t.done ? "Mark as not done" : "Mark as done"}>
+                  {t.done ? "✓" : ""}
+                </button>
+              </Form>
+              <span className="task__title">{t.title}</span>
+              <time className="task__date" dateTime={t.createdAt}>
+                {new Date(t.createdAt).toLocaleDateString()}
+              </time>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <Form
+        action="tasks.create"
+        className="add"
+        onSubmit={(e) => {
+          formRef.current = e.currentTarget;
+        }}
+        onResult={(res) => {
+          setError(res.ok ? null : (res.error ?? "Could not add the task"));
+          if (res.ok) formRef.current?.reset();
+        }}
+      >
+        <input type="hidden" name="projectId" value={projectId} />
+        <input className="input" name="title" placeholder="What needs to be done?" required />
+        <button className="button" type="submit">
+          Add task
+        </button>
       </Form>
-    </main>
+      {error && <p className="error">{error}</p>}
+    </div>
   );
 }
 
 function SettingsPage() {
   const data = useLoaderData("settings");
-  return <main>Region: <code>{data.region}</code></main>;
+  return (
+    <div className="card">
+      <dl className="settings">
+        <dt>Region</dt>
+        <dd>
+          <code>{data.region}</code>
+        </dd>
+      </dl>
+    </div>
+  );
 }
 
 const routes = defineRoutes({
