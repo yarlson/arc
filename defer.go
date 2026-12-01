@@ -2,8 +2,11 @@ package arc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
@@ -28,11 +31,12 @@ func (d Defer[T]) MarshalJSON() ([]byte, error) {
 }
 
 type deferFrame struct {
-	Kind  string `json:"kind"`
-	ID    int64  `json:"id"`
-	OK    bool   `json:"ok"`
-	Value any    `json:"value,omitempty"`
-	Error string `json:"error,omitempty"`
+	Kind  string   `json:"kind"`
+	ID    int64    `json:"id"`
+	OK    bool     `json:"ok"`
+	Value any      `json:"value,omitempty"`
+	Error string   `json:"error,omitempty"`
+	Dev   *failure `json:"dev,omitempty"`
 }
 
 type streamKey struct{}
@@ -43,13 +47,20 @@ type deferStream struct {
 	nextID atomic.Int64
 	frames chan deferFrame
 	wg     sync.WaitGroup
+	app    *App
+	path   string // request path without the query string, for logs
 }
 
-func newDeferStream(parent context.Context) (*deferStream, context.Context) {
-	cctx, cancel := context.WithCancel(parent)
+// routeKey holds the ID of the route whose loader received the context.
+type routeKey struct{}
+
+func (a *App) newDeferStream(r *http.Request) (*deferStream, context.Context) {
+	cctx, cancel := context.WithCancel(r.Context())
 	s := &deferStream{
 		cancel: cancel,
 		frames: make(chan deferFrame, 16),
+		app:    a,
+		path:   r.URL.Path,
 	}
 	// Store the stream-bearing context on s so nested Async calls inherit it.
 	s.ctx = context.WithValue(cctx, streamKey{}, s)
@@ -64,6 +75,8 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 		panic("arc.Async called outside an arc loader context")
 	}
 	id := s.nextID.Add(1)
+	source := callerSource(2)
+	route, _ := ctx.Value(routeKey{}).(string)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -74,7 +87,7 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					err = fmt.Errorf("panic in deferred loader %d: %v", id, r)
+					err = &panicError{value: r, stack: debug.Stack()}
 				}
 			}()
 			val, err = fn(s.ctx)
@@ -82,7 +95,7 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 
 		frame := deferFrame{Kind: "defer", ID: id, OK: err == nil}
 		if err != nil {
-			frame.Error = "deferred load failed"
+			frame.Error, frame.Dev = s.reportFailure(id, route, source, err)
 		} else {
 			frame.Value = val
 		}
@@ -93,6 +106,31 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 		}
 	}()
 	return Defer[T]{id: id}
+}
+
+// reportFailure logs a failed deferred value and returns what the client gets:
+// in dev mode the real message and the failure details, otherwise a generic
+// message only.
+func (s *deferStream) reportFailure(id int64, route, source string, err error) (string, *failure) {
+	if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
+		return "deferred load failed", nil
+	}
+	f := describeFailure(err)
+	f.Source = source
+	f.Route = route
+	attrs := []any{"path", s.path, "route", route, "id", id, "source", source, "error", f.Message}
+	if f.Location != "" {
+		attrs = append(attrs, "location", f.Location)
+	}
+	if f.Stack != "" {
+		attrs = append(attrs, "stack", f.Stack)
+	}
+	s.app.logger.ErrorContext(s.ctx, "arc: deferred value failed", attrs...)
+	if s.app.devMode() {
+		f = withSnippet(f)
+		return f.Message, &f
+	}
+	return "deferred load failed", nil
 }
 
 func (s *deferStream) closeWhenDone() {

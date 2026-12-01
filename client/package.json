@@ -11,12 +11,19 @@
   "homepage": "https://yarlson.github.io/arc/",
   "keywords": ["arc", "golang", "react", "vite", "vite-plugin", "fullstack"],
   "type": "module",
+  "sideEffects": [
+    "./dist/devtools.js"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./devtools": {
+      "types": "./dist/devtools.d.ts",
+      "default": "./dist/devtools.js"
     },
     "./vite": {
       "types": "./src/vite.d.ts",

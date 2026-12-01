@@ -10,7 +10,12 @@ export interface DeferFrame {
   ok: boolean;
   value?: unknown;
   error?: string;
+  /** Failure details. The Go server sends them only in dev mode. */
+  dev?: { message: string; route?: string; source?: string; stack?: string };
 }
+
+/** The rejection of a deferred value. In dev mode, `arc` holds the Go failure details. */
+export type DeferError = Error & { arc?: NonNullable<DeferFrame["dev"]> };
 
 export class DeferStore {
   private entries = new Map<
@@ -42,7 +47,7 @@ export class DeferStore {
     if (frame.ok) {
       this.resolve(frame.id, frame.value);
     } else {
-      this.reject(frame.id, frame.error || "deferred load failed");
+      this.reject(frame.id, frame.error || "deferred load failed", frame.dev);
     }
   }
 
@@ -56,11 +61,12 @@ export class DeferStore {
     }
   }
 
-  reject(id: number, message: string): void {
+  /** Rejects the value. `detail` (dev mode only) stays on the error as `arc`. */
+  reject(id: number, message: string, detail?: DeferFrame["dev"]): void {
     this.get(id);
     const entry = this.entries.get(id)!;
     if (entry.promise.status === "pending") {
-      const err = new Error(message);
+      const err: DeferError = Object.assign(new Error(message), detail ? { arc: detail } : {});
       entry.promise.status = "rejected";
       entry.promise.reason = err;
       entry.promise.catch(() => {});

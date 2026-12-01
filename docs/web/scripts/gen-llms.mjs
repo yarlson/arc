@@ -16,6 +16,7 @@ const PAGES = [
   { file: "streaming-defer.md", title: "Streaming with Defer[T]", summary: "Schedule slow Go goroutines with arc.Async(ctx, fn) and consume Promise<T> via React 19 use() inside Suspense." },
   { file: "actions-and-csrf.md", title: "Actions and CSRF Protection", summary: "Typed POST /_arc/action/{name} handlers, http.CrossOriginProtection, ActionError 422 vs 500, single-round-trip revalidation, and 303 form fallback." },
   { file: "typegen-and-vite.md", title: "Typegen and Vite Integration", summary: "Zero-AST reflect.TypeFor TypeScript generation and automatic .go watch syncing via @yarlson/arc/vite." },
+  { file: "dev-tools.md", title: "Dev Server and Dev Tools", summary: "arc dev live reload with request holding and loader revalidation, dev-mode error overlay, dev tools panel, server logging, and arc typegen/build/doctor." },
   { file: "deployment.md", title: "Deployment", summary: "Embed Vite dist with //go:embed, immutable /assets/* caching, CGO_ENABLED=0 cross-compilation, and FROM scratch containers." },
 ];
 

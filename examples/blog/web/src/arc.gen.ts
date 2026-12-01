@@ -48,3 +48,11 @@ export interface ArcRoutes {
 export interface ArcActions {
   "comments.add": { input: AddCommentInput; output: AddCommentOutput };
 }
+
+export interface ArcParams {
+  "root": Record<string, never>;
+  "index": Record<string, never>;
+  "post": { slug: string };
+}
+
+export type ArcPath = `/` | `/posts/${string}`;

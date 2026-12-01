@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -31,6 +32,7 @@ type registeredAction struct {
 	inType  reflect.Type
 	outType reflect.Type
 	invoke  func(ctx context.Context, r *http.Request) (any, error)
+	source  string
 }
 
 // Action registers a named, typed server mutation exposed at POST /_arc/action/{name}.
@@ -52,6 +54,7 @@ func Action[In, Out any](app *App, name string, fn func(context.Context, *http.R
 			}
 			return fn(ctx, r, in)
 		},
+		source: callerSource(2),
 	}
 	app.actions = append(app.actions, reg)
 	app.actionsByName[name] = reg
@@ -79,7 +82,7 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	out, err := act.invoke(r.Context(), r)
+	out, err := invokeAction(act, r)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -116,14 +119,23 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, userErr.Message, http.StatusUnprocessableEntity)
 			return
 		}
+		f := describeFailure(err)
+		f.Action = act.name
+		f.Source = act.source
+		a.logFailureDetails("arc: action failed", r, f)
 		if wantsNDJSON(r) {
-			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			frame := map[string]any{
 				"kind":  "action",
 				"ok":    false,
 				"error": "action failed",
-			})
+			}
+			if a.devMode() {
+				frame["error"] = f.Message
+				frame["dev"] = withSnippet(f)
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(frame)
 			return
 		}
 		http.Error(w, "action failed", http.StatusInternalServerError)
@@ -131,6 +143,22 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.writeActionResponse(w, r, out, "", http.StatusSeeOther)
+}
+
+// invokeAction turns a panic in the action handler into an error, so the
+// client gets the same 500 response as for a returned error.
+func invokeAction(act registeredAction, r *http.Request) (out any, err error) {
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		if rec == http.ErrAbortHandler {
+			panic(rec)
+		}
+		err = &panicError{value: rec, stack: debug.Stack()}
+	}()
+	return act.invoke(r.Context(), r)
 }
 
 func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, out any, redirectTo string, status int) {

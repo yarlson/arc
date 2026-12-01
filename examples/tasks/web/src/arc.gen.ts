@@ -49,3 +49,13 @@ export interface ArcRoutes {
 export interface ArcActions {
   "tasks.create": { input: CreateTaskInput; output: CreateTaskOutput };
 }
+
+export interface ArcParams {
+  "root": Record<string, never>;
+  "home": Record<string, never>;
+  "project": { id: string };
+  "tasks": { id: string };
+  "settings": { id: string };
+}
+
+export type ArcPath = `/` | `/projects/${string}/tasks` | `/projects/${string}/settings`;

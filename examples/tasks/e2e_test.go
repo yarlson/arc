@@ -13,7 +13,7 @@ import (
 )
 
 func TestTasksExampleEndToEndHTTPFlows(t *testing.T) {
-	app := newApp("")
+	app := newApp()
 	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 

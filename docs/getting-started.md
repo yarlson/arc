@@ -57,7 +57,7 @@ export default defineConfig({
 });
 ```
 
-`arcVite` configures `build.manifest: true`, enables dev CORS, proxies `/_arc` actions, and regenerates `src/arc.gen.ts` whenever a `.go` file changes.
+`arcVite` configures `build.manifest: true`, enables dev CORS, proxies `/_arc` actions, sends browser visits on the Vite port to the Go server, and regenerates `src/arc.gen.ts` whenever a `.go` file changes.
 
 ## 4. Mount React 19 with typed hooks
 
@@ -82,3 +82,5 @@ cd ../../..
 CGO_ENABLED=0 go build -o tasks ./examples/tasks
 ./tasks
 ```
+
+The next release adds `arc dev`, a one-command dev server with Go live reload. See [Dev Server and Dev Tools](dev-tools.md).

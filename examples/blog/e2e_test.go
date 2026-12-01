@@ -13,7 +13,7 @@ import (
 )
 
 func TestBlogExampleSEOStreamingAndValidation(t *testing.T) {
-	app := newBlogApp("")
+	app := newBlogApp()
 	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 

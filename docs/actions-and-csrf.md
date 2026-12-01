@@ -27,7 +27,7 @@ arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in Cr
 
 - **CSRF protection:** `app.Handler()` wraps all routes with Go 1.27's `http.NewCrossOriginProtection()`, rejecting cross-site `POST` requests with `403 Forbidden`.
 - **Body size limits:** Every action enforces `http.MaxBytesReader` (default 1 MiB, configurable with `arc.WithMaxActionBytes(n)`) and cleans up multipart temp files on return.
-- **Explicit error separation:** Return `arc.ActionError("message")` for user-facing `422 Unprocessable Entity` validation errors. All other errors return `500 Internal Server Error` with a generic `"action failed"` message.
+- **Explicit error separation:** Return `arc.ActionError("message")` for user-facing `422 Unprocessable Entity` validation errors. All other errors, and panics, return `500 Internal Server Error` with a generic `"action failed"` message. `arc` logs the real error with the action name and registration `file:line`; in [dev mode](dev-tools.md) the client also gets it for the error overlay.
 - **Safe redirects:** `arc.Redirect` rejects external and protocol-relative URLs with `400 Bad Request`.
 
 ## Single-Round-Trip Revalidation

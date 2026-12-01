@@ -1,0 +1,58 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"io/fs"
+	"log"
+	"net/http"
+
+	"github.com/yarlson/arc"
+)
+
+//go:embed all:web/dist
+var dist embed.FS
+
+type HomeData struct {
+	Message string `json:"message"`
+}
+
+type GreetInput struct {
+	Name string `json:"name"`
+}
+
+type GreetOutput struct {
+	Greeting string `json:"greeting"`
+}
+
+func newApp() *arc.App {
+	assets, err := fs.Sub(dist, "web/dist")
+	if err != nil {
+		log.Fatal(err)
+	}
+	app := arc.New(arc.WithAssets(assets))
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{Title: [[printf "%q" .Name]]}
+	}))
+
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, r *http.Request) (HomeData, error) {
+		return HomeData{Message: "Hello from Go"}, nil
+	}, arc.Parent(root))
+
+	arc.Action(app, "greet", func(ctx context.Context, r *http.Request, in GreetInput) (GreetOutput, error) {
+		if in.Name == "" {
+			return GreetOutput{}, arc.ActionError("name is required")
+		}
+		return GreetOutput{Greeting: "Hello, " + in.Name}, nil
+	})
+	return app
+}
+
+func main() {
+	if err := newApp().Run(":8080"); err != nil {
+		log.Fatal(err)
+	}
+}
