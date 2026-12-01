@@ -10,15 +10,15 @@
 ## 1. Install the Go module and React client
 
 ```bash
-go get github.com/yarlson/arc@v0.1.0
+go get github.com/yarlson/arc@v0.2.0
 ```
 
 In your frontend directory (`web/`):
 
 ```bash
-npm install @yarlson/arc@^0.1.0 react@^19 react-dom@^19
+npm install @yarlson/arc@^0.2.0 react@^19 react-dom@^19
 # or
-bun add @yarlson/arc@^0.1.0 react@^19 react-dom@^19
+bun add @yarlson/arc@^0.2.0 react@^19 react-dom@^19
 ```
 
 ## 2. Define routes and actions in Go
@@ -35,7 +35,7 @@ arc.Page(app, "/projects/{id}/tasks", "tasks", loadTasks,
 )
 
 arc.Action(app, "tasks.create", createTask)
-http.ListenAndServe(":8080", app.Handler())
+log.Fatal(app.Run(":8080")) // -addr, -dev, and -typegen for arc dev
 ```
 
 ## 3. Configure Vite with `arcVite`
@@ -57,30 +57,32 @@ export default defineConfig({
 });
 ```
 
-`arcVite` configures `build.manifest: true`, enables dev CORS, proxies `/_arc` actions, sends browser visits on the Vite port to the Go server, and regenerates `src/arc.gen.ts` whenever a `.go` file changes.
+`arcVite` configures `build.manifest: true`, lets the Go origin read Vite responses (CORS), proxies `/_arc` actions, sends browser visits on the Vite port to the Go server, and regenerates `src/arc.gen.ts` whenever a `.go` file changes.
 
 ## 4. Mount React 19 with typed hooks
 
 ```tsx
 import { createRoot } from "react-dom/client";
 import { ArcProvider, createTypedHooks, defineRoutes } from "@yarlson/arc";
-import type { ArcActions, ArcRoutes } from "./arc.gen";
+import type { ArcActions, ArcParams, ArcPath, ArcRoutes } from "./arc.gen";
 
-const { useLoaderData } = createTypedHooks<ArcRoutes, ArcActions>();
+const { useLoaderData } = createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
 ```
+
+`arc dev` and `arcVite` regenerate `src/arc.gen.ts` from your Go types. In `vite dev`, `arcVite` also loads the arc dev tools and error overlay.
 
 ## 5. Run in dev or build a single binary
 
 ```bash
-# Development (two terminals or `make dev-tasks`)
-go run ./examples/tasks -dev http://localhost:5173
-cd examples/tasks/web && bun run dev
+# Install the arc command as a Go tool (once per module)
+go get -tool github.com/yarlson/arc/cmd/arc
+
+# Development: Go and Vite on http://localhost:8080, Go rebuilds on save
+go tool arc dev
 
 # Production single binary (zero CGO, zero Node/Bun)
-cd examples/tasks/web && bun run build
-cd ../../..
-CGO_ENABLED=0 go build -o tasks ./examples/tasks
-./tasks
+go tool arc build -o app
+./app
 ```
 
-The next release adds `arc dev`, a one-command dev server with Go live reload. See [Dev Server and Dev Tools](dev-tools.md).
+In this repository, `make dev-tasks` and `make dev-blog` run the examples with `arc dev`. To start a new project instead, run `go run github.com/yarlson/arc/cmd/arc@v0.2.0 new hello`. See [Dev Server and Dev Tools](dev-tools.md) for `arc dev`, the error overlay, and the dev tools.

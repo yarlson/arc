@@ -10,16 +10,14 @@ description: Build fullstack Go (CGO_ENABLED=0) + React 19 apps with github.com/
 ## Install
 
 ```bash
-go get github.com/yarlson/arc@v0.1.0
-npm install @yarlson/arc@^0.1.0 react@^19 react-dom@^19
+go get github.com/yarlson/arc@v0.2.0
+npm install @yarlson/arc@^0.2.0 react@^19 react-dom@^19
 ```
 
 ## Develop
 
-Not in v0.1.0: `arc new`, `arc dev`, `arc build`, `arc doctor`, `App.Run`, the error overlay, and the dev tools need the next release of `github.com/yarlson/arc` and `@yarlson/arc`. With v0.1.0, run `go run . -dev http://localhost:5173` and `vite` in two terminals.
-
 ```bash
-go run github.com/yarlson/arc/cmd/arc@latest new hello   # scaffold a project
+go run github.com/yarlson/arc/cmd/arc@v0.2.0 new hello   # scaffold a project
 go get -tool github.com/yarlson/arc/cmd/arc
 go tool arc dev      # Go and Vite on one port (127.0.0.1:8080), rebuilds Go on save, keeps React state
 go tool arc doctor   # check toolchain, frontend install, dist/, generated types, and defineRoutes keys
@@ -34,11 +32,9 @@ go tool arc build    # typegen, vite build, tsc, CGO_ENABLED=0 go build -o bin/<
 //go:embed all:web/dist
 var embeddedDist embed.FS
 
-func newApp(devOrigin string) *arc.App {
+func newApp() *arc.App {
 	var opts []arc.Option
-	if devOrigin != "" {
-		opts = append(opts, arc.WithDevServer(devOrigin, "src/main.tsx"))
-	} else if sub, err := fs.Sub(embeddedDist, "web/dist"); err == nil {
+	if sub, err := fs.Sub(embeddedDist, "web/dist"); err == nil {
 		opts = append(opts, arc.WithAssets(sub))
 	}
 	app := arc.New(opts...)
@@ -53,12 +49,19 @@ func newApp(devOrigin string) *arc.App {
 	arc.Action(app, "tasks.create", createTask)
 	return app
 }
+
+func main() {
+	// Run handles -addr, -dev (dev mode with Vite), and -typegen, as arc dev expects.
+	if err := newApp().Run(":8080"); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
 * **Streaming slow fields:** Put `arc.Defer[T]` on your loader struct and populate it with `arc.Async(ctx, func(ctx context.Context) (T, error) { ... })`. Typegen emits `Promise<T>`.
 * **Typed actions & errors:** Return `arc.ActionError("message")` for user-facing `422` validation errors. Return normal Go errors for `500` internal failures (sanitized automatically).
 * **Redirects:** Return `arc.Redirect("/relative-path", http.StatusFound)` from loaders or `http.StatusSeeOther` from actions. External URLs are rejected.
-* **Typegen flag:** Support `-typegen <path>` calling `app.WriteTypesFile(*typegenPath)` in `main.go`.
+* **Typegen flag:** `app.Run` supports `-typegen <path>`. Without `Run`, call `app.WriteTypesFile(path)` for that flag yourself.
 
 ## Vite Config (`web/vite.config.ts`)
 
@@ -85,9 +88,10 @@ export default defineConfig({
 import { Suspense, use } from "react";
 import { createRoot } from "react-dom/client";
 import { ArcProvider, Form, Link, Outlet, createTypedHooks, defineRoutes } from "@yarlson/arc";
-import type { ArcActions, ArcRoutes, Stats } from "./arc.gen";
+import type { ArcActions, ArcParams, ArcPath, ArcRoutes, Stats } from "./arc.gen";
 
-const { useLoaderData, useAction } = createTypedHooks<ArcRoutes, ArcActions>();
+const { useLoaderData, useAction, useParams, Link, Form } =
+  createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
 
 function StatsView({ promise }: { promise: Promise<Stats> }) {
   const stats = use(promise);
@@ -106,9 +110,9 @@ createRoot(document.getElementById("root")!).render(<ArcProvider routes={routes}
 
 1. **No JS on the backend:** Never add a Node/Bun sidecar or embedded JS engine (`goja`, V8) for `arc` apps. Go renders dynamic `<head>` SEO/OpenGraph tags; React mounts `#root` via `createRoot` from inline `window.__ARC_INIT__`.
 2. **Always commit `web/dist/.gitkeep`** (unignored in `.gitignore`) so `//go:embed all:web/dist` compiles before `vite build` runs.
-3. **Re-run `-typegen` after changing Go structs** (or let `arc dev` or `arcVite` run it on `.go` saves). After the next release, check it in CI with `go tool arc typegen -check`.
+3. **Re-run `-typegen` after changing Go structs** (or let `arc dev` or `arcVite` run it on `.go` saves). Check it in CI with `go tool arc typegen -check`.
 4. **Use `<Form action="name">` for HTML forms** (submits `application/x-www-form-urlencoded` so checkboxes/numbers coerce identically with or without JS) and `useAction("name")` for JSON RPC calls.
-5. **Read parent layout data with `useLoaderData("routeID")`** (next release; in v0.1.0 the argument is ignored and the hook returns the calling route's data); the route must be in the active chain. Every route ID that Go registers needs a component in `defineRoutes`.
+5. **Read parent layout data with `useLoaderData("routeID")`** ; the route must be in the active chain. Every route ID that Go registers needs a component in `defineRoutes`.
 
 ## Verification
 

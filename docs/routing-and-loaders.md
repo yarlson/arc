@@ -55,8 +55,6 @@ Go skips the already-loaded root layout loader, runs only the newly needed segme
 
 ## Reading Route Data on the Client
 
-> **Unreleased.** This needs a release of `github.com/yarlson/arc` and `@yarlson/arc` newer than v0.1.0. It is not in v0.1.0.
-
 ```tsx
 const data = useLoaderData();                // data of the route that renders this component
 const root = useLoaderData("root");          // data of any route in the active chain

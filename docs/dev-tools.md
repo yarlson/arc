@@ -1,15 +1,13 @@
 # Dev Server and Dev Tools
 
-> **Unreleased.** This needs a release of `github.com/yarlson/arc` and `@yarlson/arc` newer than v0.1.0. It is not in v0.1.0.
-
 `arc dev` serves your Go app and Vite on one port. It rebuilds Go when you save a `.go` file and reloads loader data in the browser without losing React state. In dev mode, the browser also gets an error overlay and an inspector for routes, requests, actions, and `<head>` metadata.
 
 ## Start a project
 
 ```bash
-go run github.com/yarlson/arc/cmd/arc@latest new hello
+go run github.com/yarlson/arc/cmd/arc@v0.2.0 new hello
 cd hello
-go get github.com/yarlson/arc@latest
+go get github.com/yarlson/arc@v0.2.0
 go get -tool github.com/yarlson/arc/cmd/arc
 (cd web && npm install)
 go tool arc dev

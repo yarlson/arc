@@ -11,7 +11,7 @@ It brings the Remix and TanStack Start model to Go: nested route loaders, stream
 - **Nested layouts and soft navigation:** React 19 renders the entire UI through `<ArcProvider>`, `<Outlet>`, `<Link>`, and `<Form>`. Route transitions send `X-Arc-Loaded` so Go skips unchanged root loaders while React keeps mounted layout state intact.
 - **Typed actions with CSRF protection:** `POST /_arc/action/{name}` runs behind `http.CrossOriginProtection` and `http.MaxBytesReader`. `arc.ActionError` returns HTTP 422 for user-facing errors, while unexpected errors return HTTP 500. Successful actions revalidate active loaders in the same NDJSON response, or return `303 See Other` when JavaScript is disabled.
 - **Zero-AST TypeScript codegen and Vite plugin:** `app.WriteTypesFile` uses `reflect.TypeFor` (<1 ms) to generate `ArcRoutes` and `ArcActions`, mapping `arc.Defer[T]` to `Promise<T>`. `@yarlson/arc/vite` regenerates types automatically when `.go` files change during `vite dev`.
-- **One-command dev server (next release):** `arc new` scaffolds a project. `arc dev` serves Go and Vite on one port, rebuilds Go on save, holds requests while the server restarts, and reloads loader data without losing React state. In dev mode, an error overlay shows Go build errors and loader panics with stack traces, and a dev tools panel shows routes, loader timings, `Defer[T]` arrival, actions, and `<head>` tags.
+- **One-command dev server:** `arc new` scaffolds a project. `arc dev` serves Go and Vite on one port, rebuilds Go on save, holds requests while the server restarts, and reloads loader data without losing React state. In dev mode, an error overlay shows Go build errors and loader panics with stack traces, and a dev tools panel shows routes, loader timings, `Defer[T]` arrival, actions, and `<head>` tags.
 
 ## Request Lifecycle
 
@@ -36,8 +36,19 @@ Action <Form action="tasks.create">
 Install the Go module and React 19 client:
 
 ```bash
-go get github.com/yarlson/arc@v0.1.0
-npm install @yarlson/arc@^0.1.0 react@^19 react-dom@^19
+go get github.com/yarlson/arc@v0.2.0
+npm install @yarlson/arc@^0.2.0 react@^19 react-dom@^19
+```
+
+Or create a new project and start the dev server:
+
+```bash
+go run github.com/yarlson/arc/cmd/arc@v0.2.0 new hello
+cd hello
+go get github.com/yarlson/arc@v0.2.0
+go get -tool github.com/yarlson/arc/cmd/arc
+(cd web && npm install)
+go tool arc dev   # open http://localhost:8080
 ```
 
 ### Go backend (`main.go`)
@@ -54,7 +65,7 @@ arc.Page(app, "/projects/{id}/tasks", "tasks", loadTasks,
 )
 
 arc.Action(app, "tasks.create", createTask)
-http.ListenAndServe(":8080", app.Handler())
+log.Fatal(app.Run(":8080")) // -addr, -dev, and -typegen for arc dev
 ```
 
 ### Vite config (`web/vite.config.ts`)
@@ -78,9 +89,9 @@ export default defineConfig({
 import { Suspense, use } from "react";
 import { createRoot } from "react-dom/client";
 import { ArcProvider, Form, Outlet, createTypedHooks, defineRoutes } from "@yarlson/arc";
-import type { ArcActions, ArcRoutes } from "./arc.gen";
+import type { ArcActions, ArcParams, ArcPath, ArcRoutes } from "./arc.gen";
 
-const { useLoaderData } = createTypedHooks<ArcRoutes, ArcActions>();
+const { useLoaderData } = createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
 
 function TasksPage() {
   const data = useLoaderData("tasks");

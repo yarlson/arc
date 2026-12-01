@@ -28,8 +28,6 @@ Running `go run . -typegen web/src/arc.gen.ts` emits interfaces in under 1 ms:
 | `arc.Defer[T]` | `Promise<T>` |
 | anonymous embedded struct | flattened fields |
 
-> **Unreleased.** This needs a release of `github.com/yarlson/arc` and `@yarlson/arc` newer than v0.1.0. It is not in v0.1.0.
-
 The file also contains `ArcParams`, the path parameters of each route, and `ArcPath`, a template literal type that matches the URL of every page:
 
 ```ts
@@ -42,8 +40,6 @@ export type ArcPath = `/` | `/projects/${string}/tasks`;
 ```
 
 ## Typed Hooks and Components
-
-> **Unreleased.** This needs a release of `github.com/yarlson/arc` and `@yarlson/arc` newer than v0.1.0. It is not in v0.1.0.
 
 Pass the generated types to `createTypedHooks`:
 
