@@ -3,8 +3,10 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   startTransition,
 } from "react";
 import { DeferFrame, DeferStore, reviveData } from "./defer.js";
@@ -14,11 +16,54 @@ export interface RouteMatch {
   data: unknown;
 }
 
+/** Document metadata resolved by the Go route chain. */
+export interface ArcHead {
+  title?: string;
+  description?: string;
+  canonical?: string;
+  ogTitle?: string;
+  ogImage?: string;
+}
+
+/** Diagnostics the Go server adds to every route payload in dev mode only. */
+export interface DevInfo {
+  timingMs: Record<string, number>;
+  viteOrigin: string;
+}
+
 export interface InitPayload {
   url: string;
   chain: string[];
   matches: RouteMatch[];
+  params?: Record<string, string>;
+  /** Metadata of each route in this payload that has arc.Meta. */
+  heads?: Record<string, ArcHead>;
   title?: string;
+  dev?: DevInfo;
+}
+
+/** A location in a Go source file with the lines around it. */
+export interface SourceSnippet {
+  file: string;
+  line: number;
+  first: number;
+  lines: string[];
+}
+
+/**
+ * A failed navigation, revalidation, or render. `route`, `source`, and `stack`
+ * are present only when the Go server runs in dev mode.
+ */
+export interface ArcError {
+  status?: number;
+  message: string;
+  route?: string;
+  action?: string;
+  source?: string;
+  /** The line that panicked. */
+  location?: string;
+  stack?: string;
+  snippet?: SourceSnippet;
 }
 
 export type RouteMap = Record<string, React.ComponentType>;
@@ -31,18 +76,31 @@ interface RouterState {
   url: string;
   chain: string[];
   dataByID: Record<string, unknown>;
+  params: Record<string, string>;
   navigating: boolean;
+  error: ArcError | null;
+  dev?: DevInfo;
+  /** Metadata per route, kept for layouts that soft navigation does not reload. */
+  headByID: Record<string, ArcHead>;
+  /** Increments each time the server sends new route data. */
+  revision: number;
+}
+
+type ActionResult<Out = unknown> = { ok: boolean; data?: Out; error?: string };
+
+interface NavigateOptions {
+  replace?: boolean;
 }
 
 interface RouterContextValue {
   routes: RouteMap;
   state: RouterState;
   depth: number;
-  navigate: (to: string, opts?: { replace?: boolean }) => Promise<void>;
-  submitAction: <Out = unknown>(
-    name: string,
-    payload: unknown
-  ) => Promise<{ ok: boolean; data?: Out; error?: string }>;
+  navigate: (to: string, opts?: NavigateOptions) => Promise<void>;
+  revalidate: () => Promise<void>;
+  submitAction: <Out = unknown>(name: string, payload: unknown) => Promise<ActionResult<Out>>;
+  setError: (error: ArcError | null) => void;
+  fetch: typeof fetch;
 }
 
 const RouterContext = createContext<RouterContextValue | null>(null);
@@ -53,6 +111,107 @@ declare global {
     __ARC_DEFER__?: DeferFrame[];
     __ARC_PUSH__?: (frame: DeferFrame) => void;
   }
+}
+
+/** Changes to a recorded request. Times are performance.now() milliseconds. */
+export interface DevTracePatch {
+  start?: number;
+  end?: number;
+  status?: number;
+  error?: string;
+  result?: unknown;
+  loaders?: Record<string, number>;
+}
+
+/** A request recorded by the dev tools. */
+export interface DevTrace {
+  readonly ended: boolean;
+  update(patch: DevTracePatch): void;
+  defer(frame: DeferFrame, at?: number): void;
+}
+
+export type DevTraceKind = "document" | "navigation" | "revalidate" | "action";
+
+/**
+ * What `@yarlson/arc/devtools` registers when it loads. ArcProvider uses it
+ * only while the Go server runs in dev mode. Not for application code.
+ */
+export interface DevToolsPlugin {
+  /** Wraps the route tree: catches render errors and renders the panel and overlay. */
+  Root: React.ComponentType<{ children: React.ReactNode }>;
+  trace(kind: DevTraceKind, target: string, payload?: unknown): DevTrace;
+  /** Hands a deferred frame to `deliver`, possibly later or changed, to test Suspense states. */
+  deliverDefer(frame: DeferFrame, deliver: (frame: DeferFrame) => void): void;
+}
+
+let devToolsPlugin: DevToolsPlugin | null = null;
+const devToolsListeners = new Set<() => void>();
+
+/** Called by `@yarlson/arc/devtools` when it loads. Not for application code. */
+export function registerDevTools(plugin: DevToolsPlugin): void {
+  devToolsPlugin = plugin;
+  for (const listener of devToolsListeners) listener();
+}
+
+function subscribeDevTools(listener: () => void): () => void {
+  devToolsListeners.add(listener);
+  return () => {
+    devToolsListeners.delete(listener);
+  };
+}
+
+function getDevTools(): DevToolsPlugin | null {
+  return devToolsPlugin;
+}
+
+/** Merges route metadata along the chain; child routes override the fields they set. */
+export function resolveHead(chain: string[], headByID: Record<string, ArcHead>): ArcHead {
+  const head: ArcHead = {};
+  for (const id of chain) {
+    for (const [key, value] of Object.entries(headByID[id] ?? {})) {
+      if (value) head[key as keyof ArcHead] = value;
+    }
+  }
+  return head;
+}
+
+function setHeadTag(selector: string, create: () => HTMLElement, attr: string, value?: string): void {
+  let el = document.head.querySelector(selector);
+  if (!value) {
+    el?.remove();
+    return;
+  }
+  if (!el) {
+    el = create();
+    document.head.appendChild(el);
+  }
+  el.setAttribute(attr, value);
+}
+
+function metaTag(key: "name" | "property", value: string): () => HTMLElement {
+  return () => {
+    const el = document.createElement("meta");
+    el.setAttribute(key, value);
+    return el;
+  };
+}
+
+/** Updates the <head> tags that the Go shell renders, after a soft navigation. */
+function applyHead(head: ArcHead): void {
+  if (head.title) document.title = head.title;
+  setHeadTag('meta[name="description"]', metaTag("name", "description"), "content", head.description);
+  setHeadTag(
+    'link[rel="canonical"]',
+    () => {
+      const el = document.createElement("link");
+      el.rel = "canonical";
+      return el;
+    },
+    "href",
+    head.canonical
+  );
+  setHeadTag('meta[property="og:title"]', metaTag("property", "og:title"), "content", head.ogTitle);
+  setHeadTag('meta[property="og:image"]', metaTag("property", "og:image"), "content", head.ogImage);
 }
 
 async function readNDJSON(
@@ -94,9 +253,20 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
     url: init.url,
     chain: init.chain,
     dataByID,
+    params: init.params ?? {},
     navigating: false,
+    error: null,
+    dev: init.dev,
+    headByID: init.heads ?? {},
+    revision: 0,
   };
 }
+
+function deferError(frame: DeferFrame): ArcError | null {
+  return !frame.ok && frame.dev ? { ...frame.dev } : null;
+}
+
+type HistoryUpdate = "push" | "replace" | "none";
 
 function commonParentSegments(chain: string[]): string[] {
   // Only reuse the root layout automatically; parameterized intermediate layouts
@@ -108,6 +278,22 @@ function isNDJSONResponse(res: Response): boolean {
   return (res.headers.get("content-type") ?? "").includes("application/x-ndjson");
 }
 
+async function responseError(res: Response): Promise<ArcError> {
+  const text = (await res.text()).trim();
+  return { status: res.status, message: text || res.statusText || `request failed with ${res.status}` };
+}
+
+function frameError(frame: Record<string, unknown>, status?: number): ArcError {
+  const detail = (frame.error ?? {}) as Partial<ArcError>;
+  return { ...detail, status, message: detail.message ?? "request failed" };
+}
+
+function missingRouteError(id: string): Error {
+  return new Error(
+    `arc: route "${id}" has no component. Add it to defineRoutes({ ... }) in your client entry.`
+  );
+}
+
 export function ArcProvider({
   routes,
   initialPayload,
@@ -117,53 +303,120 @@ export function ArcProvider({
   initialPayload?: InitPayload;
   fetchImpl?: typeof fetch;
 }) {
-  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const fetchFn = useMemo(() => fetchImpl ?? globalThis.fetch.bind(globalThis), [fetchImpl]);
   const initStoreRef = useRef<DeferStore | null>(null);
   if (!initStoreRef.current) {
     initStoreRef.current = new DeferStore();
   }
+  const documentTraceRef = useRef<DevTrace | null>(null);
+  // Deferred frames of the first page load that arrived before the dev tools loaded.
+  const earlyFramesRef = useRef<{ frame: DeferFrame; at: number }[]>([]);
+  const mountedAtRef = useRef(0);
 
   const [state, setState] = useState<RouterState>(() => {
     const init = initialPayload ?? window.__ARC_INIT__ ?? { url: "/", chain: [], matches: [] };
     const store = initStoreRef.current!;
     const buffered = window.__ARC_DEFER__?.splice(0) ?? [];
+    let error: ArcError | null = null;
     for (const f of buffered) {
       store.push(f);
+      if (init.dev) earlyFramesRef.current.push({ frame: f, at: performance.now() });
+      error = error ?? deferError(f);
     }
-    return buildInitialState(init, store);
+    return { ...buildInitialState(init, store), error };
   });
 
   const stateRef = useRef(state);
   stateRef.current = state;
   const navAbortRef = useRef<AbortController | null>(null);
 
+  const registeredDevTools = useSyncExternalStore(subscribeDevTools, getDevTools, getDevTools);
+  const devTools = state.dev ? registeredDevTools : null;
+  const devToolsRef = useRef(devTools);
+  devToolsRef.current = devTools;
+
+  const setError = useCallback((error: ArcError | null) => {
+    setState((prev) => ({ ...prev, error, navigating: false }));
+  }, []);
+
+  const pushDefer = useCallback(
+    (store: DeferStore, req: DevTrace | null, frame: DeferFrame) => {
+      const deliver = (f: DeferFrame) => {
+        store.push(f);
+        req?.defer(f);
+        const error = deferError(f);
+        if (error) setError(error);
+      };
+      const tools = devToolsRef.current;
+      if (tools) tools.deliverDefer(frame, deliver);
+      else deliver(frame);
+    },
+    [setError]
+  );
+
+  const pendingHashRef = useRef("");
   useEffect(() => {
+    const hash = pendingHashRef.current;
+    if (!hash) return;
+    pendingHashRef.current = "";
+    document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
+  }, [state.revision]);
+
+  const trace = useCallback(
+    (kind: DevTraceKind, target: string, payload?: unknown) =>
+      devToolsRef.current?.trace(kind, target, payload) ?? null,
+    []
+  );
+
+  // Record the first page load once the dev tools have loaded.
+  useEffect(() => {
+    const dev = stateRef.current.dev;
+    if (!devTools || !dev || documentTraceRef.current) return;
+    const req = devTools.trace("document", stateRef.current.url);
+    req.update({ start: 0, end: mountedAtRef.current, status: 200, loaders: dev.timingMs });
+    for (const { frame, at } of earlyFramesRef.current) req.defer(frame, at);
+    earlyFramesRef.current = [];
+    documentTraceRef.current = req;
+  }, [devTools]);
+
+  useEffect(() => {
+    mountedAtRef.current = performance.now();
     const store = initStoreRef.current!;
+    const pushInitial = (frame: DeferFrame) => {
+      if (stateRef.current.dev && !documentTraceRef.current) {
+        earlyFramesRef.current.push({ frame, at: performance.now() });
+      }
+      pushDefer(store, documentTraceRef.current, frame);
+    };
     // Drain any frames buffered between initial render and effect commit.
     const lateBuffered = window.__ARC_DEFER__?.splice(0) ?? [];
     for (const f of lateBuffered) {
-      store.push(f);
+      pushInitial(f);
     }
-    window.__ARC_PUSH__ = (frame: DeferFrame) => store.push(frame);
+    window.__ARC_PUSH__ = pushInitial;
     return () => {
       window.__ARC_PUSH__ = (frame: DeferFrame) => {
         window.__ARC_DEFER__ = window.__ARC_DEFER__ ?? [];
         window.__ARC_DEFER__.push(frame);
       };
     };
-  }, []);
+  }, [pushDefer]);
 
   const applyInitFrame = useCallback(
-    (frame: InitPayload, store: DeferStore, pushHistory: boolean, replaceHistory: boolean) => {
-      if (frame.title) {
+    (frame: InitPayload, store: DeferStore, history: HistoryUpdate, hash = "") => {
+      const headByID = { ...stateRef.current.headByID, ...frame.heads };
+      if (frame.heads) {
+        applyHead(resolveHead(frame.chain, headByID));
+      } else if (frame.title) {
         document.title = frame.title;
       }
-      if (pushHistory && typeof window !== "undefined" && window.history) {
-        if (replaceHistory) {
-          window.history.replaceState(null, "", frame.url);
+      if (history !== "none" && typeof window !== "undefined" && window.history) {
+        if (history === "replace") {
+          window.history.replaceState(null, "", frame.url + hash);
         } else {
-          window.history.pushState(null, "", frame.url);
+          window.history.pushState(null, "", frame.url + hash);
         }
+        pendingHashRef.current = hash;
       }
       startTransition(() => {
         setState((prev) => {
@@ -175,7 +428,12 @@ export function ArcProvider({
             url: frame.url,
             chain: frame.chain,
             dataByID: nextData,
+            params: frame.params ?? {},
             navigating: false,
+            error: null,
+            dev: frame.dev ?? prev.dev,
+            headByID: { ...prev.headByID, ...frame.heads },
+            revision: prev.revision + 1,
           };
         });
       });
@@ -184,72 +442,106 @@ export function ArcProvider({
   );
 
   const navigate = useCallback(
-    async (to: string, opts?: { replace?: boolean; fromPopState?: boolean }) => {
+    async (
+      to: string,
+      opts?: NavigateOptions & { fromPopState?: boolean; revalidate?: boolean }
+    ): Promise<void> => {
       navAbortRef.current?.abort();
       const controller = new AbortController();
       navAbortRef.current = controller;
 
       setState((prev) => ({ ...prev, navigating: true }));
 
-      const loaded = commonParentSegments(stateRef.current.chain);
       const headers: Record<string, string> = {
         Accept: "application/x-ndjson",
       };
+      const loaded = opts?.revalidate ? [] : commonParentSegments(stateRef.current.chain);
       if (loaded.length > 0) {
         headers["X-Arc-Loaded"] = loaded.join(",");
       }
+      const req = trace(opts?.revalidate ? "revalidate" : "navigation", to);
+      const markAborted = () => {
+        if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
+      };
+      const hashIndex = to.indexOf("#");
+      const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
+      const hash = hashIndex === -1 ? "" : to.slice(hashIndex);
+      const history: HistoryUpdate =
+        opts?.fromPopState || opts?.revalidate ? "none" : opts?.replace ? "replace" : "push";
 
       try {
-        const res = await fetchFn(to, { headers, signal: controller.signal });
-        if (controller.signal.aborted) return;
+        const res = await fetchFn(path, { headers, signal: controller.signal });
+        if (controller.signal.aborted) {
+          markAborted();
+          return;
+        }
+        req?.update({ status: res.status });
         if (!isNDJSONResponse(res)) {
-          setState((prev) => ({ ...prev, navigating: false }));
+          const error = await responseError(res);
+          req?.update({ end: performance.now(), error: error.message });
+          setError(error);
           return;
         }
         const navStore = new DeferStore();
         await readNDJSON(res, (frame) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted) {
+            markAborted();
+            return;
+          }
           if (frame.kind === "redirect" && typeof frame.location === "string") {
+            req?.update({ end: performance.now(), result: { redirect: frame.location } });
             void navigate(frame.location, { replace: true });
             return;
           }
+          if (frame.kind === "error") {
+            const error = frameError(frame, res.status);
+            req?.update({ end: performance.now(), error: error.message });
+            setError(error);
+            return;
+          }
           if (frame.kind === "init") {
-            applyInitFrame(
-              frame as unknown as InitPayload,
-              navStore,
-              !opts?.fromPopState,
-              Boolean(opts?.replace)
-            );
+            const init = frame as unknown as InitPayload;
+            req?.update({ end: performance.now(), loaders: init.dev?.timingMs });
+            applyInitFrame(init, navStore, history, hash);
             return;
           }
           if (frame.kind === "defer") {
-            navStore.push(frame as unknown as DeferFrame);
+            pushDefer(navStore, req, frame as unknown as DeferFrame);
           }
         });
       } catch (err: unknown) {
-        if ((err as { name?: string })?.name === "AbortError") return;
-        setState((prev) => ({ ...prev, navigating: false }));
+        if ((err as { name?: string })?.name === "AbortError") {
+          markAborted();
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        req?.update({ end: performance.now(), error: message });
+        setError({ message });
       }
     },
-    [applyInitFrame, fetchFn]
+    [applyInitFrame, fetchFn, pushDefer, setError, trace]
+  );
+
+  const revalidate = useCallback(
+    () => navigate(stateRef.current.url, { revalidate: true }),
+    [navigate]
   );
 
   useEffect(() => {
     const onPopState = () => {
-      void navigate(window.location.pathname + window.location.search, {
-        fromPopState: true,
-      });
+      const url = window.location.pathname + window.location.search;
+      // Moving between fragments of the same page needs no server request.
+      if (url === stateRef.current.url) return;
+      void navigate(url, { fromPopState: true });
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, [navigate]);
 
   const submitAction = useCallback(
-    async <Out = unknown,>(
-      name: string,
-      payload: unknown
-    ): Promise<{ ok: boolean; data?: Out; error?: string }> => {
+    async <Out = unknown,>(name: string, payload: unknown): Promise<ActionResult<Out>> => {
       const isFormBody = payload instanceof URLSearchParams;
+      const req = trace("action", name, isFormBody ? Object.fromEntries(payload) : payload);
       const res = await fetchFn(`/_arc/action/${encodeURIComponent(name)}`, {
         method: "POST",
         headers: {
@@ -261,14 +553,17 @@ export function ArcProvider({
         },
         body: isFormBody ? payload.toString() : JSON.stringify(payload ?? {}),
       });
+      req?.update({ status: res.status });
 
       if (!isNDJSONResponse(res)) {
         const text = (await res.text()).trim();
-        return { ok: false, error: text || res.statusText || "action failed" };
+        const error = text || res.statusText || "action failed";
+        req?.update({ end: performance.now(), error });
+        return { ok: false, error };
       }
 
       const revalStore = new DeferStore();
-      let actionResult: { ok: boolean; data?: Out; error?: string } = { ok: res.ok };
+      let actionResult: ActionResult<Out> = { ok: res.ok };
       let pendingRedirect: string | null = null;
       let sawInitOrRedirect = false;
 
@@ -279,6 +574,10 @@ export function ArcProvider({
             data: frame.data as Out | undefined,
             error: typeof frame.error === "string" ? frame.error : undefined,
           };
+          req?.update({ end: performance.now(), result: frame.data, error: actionResult.error });
+          if (frame.dev) {
+            setError({ ...(frame.dev as ArcError), status: res.status });
+          }
           if (typeof frame.redirect === "string" && frame.redirect !== "") {
             pendingRedirect = frame.redirect;
           }
@@ -289,18 +588,19 @@ export function ArcProvider({
           void navigate(frame.location, { replace: true });
           return;
         }
+        if (frame.kind === "error") {
+          setError(frameError(frame, res.status));
+          return;
+        }
         if (frame.kind === "init") {
           sawInitOrRedirect = true;
-          applyInitFrame(
-            frame as unknown as InitPayload,
-            revalStore,
-            frame.url !== stateRef.current.url,
-            false
-          );
+          const init = frame as unknown as InitPayload;
+          req?.update({ loaders: init.dev?.timingMs });
+          applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
           return;
         }
         if (frame.kind === "defer") {
-          revalStore.push(frame as unknown as DeferFrame);
+          pushDefer(revalStore, req, frame as unknown as DeferFrame);
         }
       });
 
@@ -310,18 +610,51 @@ export function ArcProvider({
 
       return actionResult;
     },
-    [applyInitFrame, fetchFn, navigate]
+    [applyInitFrame, fetchFn, navigate, pushDefer, setError, trace]
   );
 
   const rootID = state.chain[0];
   const RootComp = rootID ? routes[rootID] : null;
-  if (!RootComp) return null;
+  const DevRoot = devTools?.Root;
+  if (rootID && !RootComp && !DevRoot) throw missingRouteError(rootID);
+
+  const value: RouterContextValue = {
+    routes,
+    state,
+    depth: 0,
+    navigate,
+    revalidate,
+    submitAction,
+    setError,
+    fetch: fetchFn,
+  };
+
+  if (!DevRoot) {
+    return RootComp ? (
+      <RouterContext.Provider value={value}>
+        <RootComp />
+      </RouterContext.Provider>
+    ) : null;
+  }
 
   return (
-    <RouterContext.Provider value={{ routes, state, depth: 0, navigate, submitAction }}>
-      <RootComp />
+    <RouterContext.Provider value={value}>
+      <DevRoot>{RootComp ? <RootComp /> : <MissingRoute id={rootID} />}</DevRoot>
     </RouterContext.Provider>
   );
+}
+
+/** Throws the missing-route error inside the dev tools' error boundary. */
+function MissingRoute({ id }: { id: string | undefined }): null {
+  if (id) throw missingRouteError(id);
+  return null;
+}
+
+/** Router internals for the dev tools. Not part of the public API. */
+export function useRouterInternals(): RouterContextValue {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("arc dev tools must be rendered inside ArcProvider");
+  return ctx;
 }
 
 export function Outlet() {
@@ -331,7 +664,7 @@ export function Outlet() {
   const nextID = ctx.state.chain[nextDepth];
   if (!nextID) return null;
   const Comp = ctx.routes[nextID];
-  if (!Comp) return null;
+  if (!Comp) throw missingRouteError(nextID);
   return (
     <RouterContext.Provider value={{ ...ctx, depth: nextDepth }}>
       <Comp />
@@ -339,11 +672,35 @@ export function Outlet() {
   );
 }
 
-export function useLoaderData<T = unknown>(): T {
+/**
+ * Returns loader data for `routeID`, or for the route component that calls it
+ * when `routeID` is omitted. `routeID` must be in the active route chain.
+ */
+export function useLoaderData<T = unknown>(routeID?: string): T {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useLoaderData must be called inside ArcProvider");
-  const routeID = ctx.state.chain[ctx.depth];
-  return ctx.state.dataByID[routeID] as T;
+  const id = routeID ?? ctx.state.chain[ctx.depth];
+  if (!ctx.state.chain.includes(id)) {
+    throw new Error(
+      `useLoaderData("${id}"): route is not in the active chain [${ctx.state.chain.join(", ")}]`
+    );
+  }
+  return ctx.state.dataByID[id] as T;
+}
+
+/**
+ * Returns the path parameters of the current URL, such as `{ id: "42" }` for
+ * `/projects/{id}`. If `routeID` is given, it must be in the active route chain.
+ */
+export function useParams<T extends Record<string, string> = Record<string, string>>(routeID?: string): T {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useParams must be called inside ArcProvider");
+  if (routeID !== undefined && !ctx.state.chain.includes(routeID)) {
+    throw new Error(
+      `useParams("${routeID}"): route is not in the active chain [${ctx.state.chain.join(", ")}]`
+    );
+  }
+  return ctx.state.params as T;
 }
 
 export function useNavigation() {
@@ -352,7 +709,9 @@ export function useNavigation() {
   return {
     url: ctx.state.url,
     navigating: ctx.state.navigating,
+    error: ctx.state.error,
     navigate: ctx.navigate,
+    revalidate: ctx.revalidate,
   };
 }
 
@@ -387,31 +746,50 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
 
 export type ActionMap = Record<string, { input: unknown; output: unknown }>;
 
+/** A path that matches `P`, optionally followed by a query string or fragment. */
+export type ArcHref<P extends string> = P | `${P}?${string}` | `${P}#${string}`;
+
+export type LinkProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & {
+  to: string;
+  replace?: boolean;
+};
+
+export type FormProps = Omit<React.FormHTMLAttributes<HTMLFormElement>, "action"> & {
+  action: string;
+  onResult?: (res: { ok: boolean; data?: unknown; error?: string }) => void;
+};
+
 /**
  * Creates strongly typed route and action hooks bound to your generated
- * `ArcRoutes` and `ArcActions` interfaces from `arc.gen.ts`.
+ * `ArcRoutes`, `ArcActions`, `ArcParams`, and `ArcPath` types from `arc.gen.ts`.
  */
 export function createTypedHooks<
   TRoutes extends object,
   TActions extends { [K in keyof TActions]: { input: unknown; output: unknown } },
+  TParams extends { [K in keyof TParams]: Record<string, string> } = Record<
+    keyof TRoutes,
+    Record<string, string>
+  >,
+  TPath extends string = string,
 >() {
   return {
-    useLoaderData<K extends keyof TRoutes>(_routeID?: K): TRoutes[K] {
-      return useLoaderData<TRoutes[K]>();
+    useLoaderData<K extends keyof TRoutes & string>(routeID?: K): TRoutes[K] {
+      return useLoaderData<TRoutes[K]>(routeID);
     },
     useAction<K extends keyof TActions & string>(name: K) {
       return useAction<TActions[K]["input"], TActions[K]["output"]>(name);
     },
+    useParams<K extends keyof TParams & string>(routeID: K): TParams[K] {
+      return useParams(routeID) as TParams[K];
+    },
+    Link: Link as (props: Omit<LinkProps, "to"> & { to: ArcHref<TPath> }) => React.ReactElement,
+    Form: Form as (
+      props: Omit<FormProps, "action"> & { action: keyof TActions & string }
+    ) => React.ReactElement,
   };
 }
 
-export function Link({
-  to,
-  replace,
-  onClick,
-  children,
-  ...rest
-}: React.AnchorHTMLAttributes<HTMLAnchorElement> & { to: string; replace?: boolean }) {
+export function Link({ to, replace, onClick, children, ...rest }: LinkProps) {
   const ctx = useContext(RouterContext);
   return (
     <a
@@ -430,6 +808,10 @@ export function Link({
         ) {
           return;
         }
+        const hashIndex = to.indexOf("#");
+        const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
+        // A fragment on the current page: let the browser scroll to it.
+        if (hashIndex !== -1 && (path === "" || path === ctx.state.url)) return;
         e.preventDefault();
         void ctx.navigate(to, { replace });
       }}
@@ -439,16 +821,7 @@ export function Link({
   );
 }
 
-export function Form({
-  action,
-  onResult,
-  onSubmit,
-  children,
-  ...rest
-}: Omit<React.FormHTMLAttributes<HTMLFormElement>, "action"> & {
-  action: string;
-  onResult?: (res: { ok: boolean; data?: unknown; error?: string }) => void;
-}) {
+export function Form({ action, onResult, onSubmit, children, ...rest }: FormProps) {
   const ctx = useContext(RouterContext);
   return (
     <form

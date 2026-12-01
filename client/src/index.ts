@@ -10,5 +10,18 @@ export {
   useAction,
   useLoaderData,
   useNavigation,
+  useParams,
 } from "./router.js";
-export type { ActionMap, InitPayload, RouteMap, RouteMatch } from "./router.js";
+export type {
+  ActionMap,
+  ArcError,
+  ArcHead,
+  ArcHref,
+  DevInfo,
+  FormProps,
+  InitPayload,
+  LinkProps,
+  RouteMap,
+  RouteMatch,
+  SourceSnippet,
+} from "./router.js";

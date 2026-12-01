@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"embed"
-	"flag"
 	"fmt"
 	"io/fs"
 	"log"
@@ -89,13 +88,11 @@ func newBlogStore() *blogStore {
 	}
 }
 
-func newBlogApp(devOrigin string) *arc.App {
+func newBlogApp() *arc.App {
 	store := newBlogStore()
 
 	var opts []arc.Option
-	if devOrigin != "" {
-		opts = append(opts, arc.WithDevServer(devOrigin, "src/main.tsx"))
-	} else if sub, err := fs.Sub(embeddedDist, "web/dist"); err == nil {
+	if sub, err := fs.Sub(embeddedDist, "web/dist"); err == nil {
 		opts = append(opts, arc.WithAssets(sub))
 	}
 
@@ -178,19 +175,7 @@ func newBlogApp(devOrigin string) *arc.App {
 }
 
 func main() {
-	addr := flag.String("addr", ":8081", "HTTP listen address")
-	devOrigin := flag.String("dev", "", "Vite dev server origin")
-	typegenPath := flag.String("typegen", "", "Write generated TypeScript types to path and exit")
-	flag.Parse()
-
-	app := newBlogApp(*devOrigin)
-	if *typegenPath != "" {
-		if err := app.WriteTypesFile(*typegenPath); err != nil {
-			log.Fatalf("typegen failed: %v", err)
-		}
-		return
+	if err := newBlogApp().Run(":8081"); err != nil {
+		log.Fatal(err)
 	}
-
-	log.Printf("arc blog listening on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, app.Handler()))
 }

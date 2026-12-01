@@ -26,7 +26,12 @@ import {
   defineRoutes,
   useAction,
   useLoaderData,
+  useNavigation,
+  useParams,
 } from "./index";
+import { createTypedHooks } from "./index";
+import { devTrace } from "./devtrace";
+import "./devtools";
 
 function RootLayout() {
   const data = useLoaderData<{ user: string }>();
@@ -253,5 +258,631 @@ describe("ArcProvider client runtime", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+});
+
+async function mount(element: React.ReactElement) {
+  document.body.innerHTML = `<div id="root"></div>`;
+  const rootEl = document.getElementById("root")!;
+  const root = createRoot(rootEl);
+  await act(async () => {
+    root.render(element);
+  });
+  return {
+    rootEl,
+    text: (testID: string) => rootEl.querySelector(`[data-testid="${testID}"]`)?.textContent,
+    click: async (testID: string) => {
+      await act(async () => {
+        (rootEl.querySelector(`[data-testid="${testID}"]`) as HTMLElement).click();
+      });
+    },
+    unmount: () => act(async () => root.unmount()),
+  };
+}
+
+function ndjson(...frames: unknown[]): Response {
+  return new Response(frames.map((f) => JSON.stringify(f)).join("\n"), {
+    headers: { "Content-Type": "application/x-ndjson" },
+  });
+}
+
+/** Waits for the lazily loaded dev tools to render a node, for up to 50 event loop turns. */
+async function waitForDevTools(selector: string): Promise<Element | null> {
+  for (let i = 0; i < 50; i++) {
+    const found = document.querySelector("arc-devtools")?.shadowRoot?.querySelector(selector);
+    if (found) return found;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+  return null;
+}
+
+describe("router developer experience", () => {
+  test("useLoaderData(routeID) returns that route's data from a nested component", async () => {
+    function Root() {
+      return <Outlet />;
+    }
+    function Page() {
+      const own = useLoaderData<{ page: string }>();
+      const root = useLoaderData<{ user: string }>("root");
+      return <span data-testid="out">{`${own.page} by ${root.user}`}</span>;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: Root, page: Page })}
+        initialPayload={{
+          url: "/p",
+          chain: ["root", "page"],
+          matches: [
+            { id: "root", data: { user: "Ada" } },
+            { id: "page", data: { page: "Report" } },
+          ],
+        }}
+      />
+    );
+    expect(app.text("out")).toBe("Report by Ada");
+    await app.unmount();
+  });
+
+  test("useLoaderData throws for a route outside the active chain", async () => {
+    let caught = "";
+    function Page() {
+      try {
+        useLoaderData("settings");
+      } catch (err) {
+        caught = (err as Error).message;
+      }
+      return null;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+      />
+    );
+    expect(caught).toBe('useLoaderData("settings"): route is not in the active chain [page]');
+    await app.unmount();
+  });
+
+  test("a route without a component fails with a message naming the route", async () => {
+    const original = console.error;
+    console.error = () => {};
+    let caught = "";
+    class Catch extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+      state = { failed: false };
+      static getDerivedStateFromError() {
+        return { failed: true };
+      }
+      componentDidCatch(err: Error) {
+        caught = err.message;
+      }
+      render() {
+        return this.state.failed ? null : this.props.children;
+      }
+    }
+    const app = await mount(
+      <Catch>
+        <ArcProvider
+          routes={defineRoutes({ root: () => <Outlet /> })}
+          initialPayload={{
+            url: "/x",
+            chain: ["root", "missing"],
+            matches: [{ id: "root", data: {} }, { id: "missing", data: {} }],
+          }}
+        />
+      </Catch>
+    );
+    console.error = original;
+    expect(caught).toBe(
+      'arc: route "missing" has no component. Add it to defineRoutes({ ... }) in your client entry.'
+    );
+    await app.unmount();
+  });
+
+  test("a failed soft navigation is reported through useNavigation().error", async () => {
+    function Page() {
+      const { error } = useNavigation();
+      return (
+        <div>
+          <Link data-testid="go" to="/broken">Go</Link>
+          <span data-testid="error">{error ? `${error.status} ${error.message}` : "none"}</span>
+        </div>
+      );
+    }
+    const mockFetch = (async () =>
+      new Response("loader error", { status: 500, headers: { "Content-Type": "text/plain" } })) as unknown as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("go");
+    expect(app.text("error")).toBe("500 loader error");
+    await app.unmount();
+  });
+
+  test("revalidate reloads every loader for the current URL and keeps component state", async () => {
+    const calls: { url: string; headers: Record<string, string> }[] = [];
+    function Root() {
+      const data = useLoaderData<{ version: number }>();
+      const { revalidate } = useNavigation();
+      const [clicks, setClicks] = useState(0);
+      return (
+        <div>
+          <span data-testid="version">{data.version}</span>
+          <button data-testid="count" onClick={() => setClicks((n) => n + 1)}>{clicks}</button>
+          <button data-testid="revalidate" onClick={() => void revalidate()}>Revalidate</button>
+          <Outlet />
+        </div>
+      );
+    }
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), headers: (init?.headers ?? {}) as Record<string, string> });
+      return ndjson({
+        kind: "init",
+        url: "/p/7",
+        chain: ["root", "page"],
+        params: { id: "7" },
+        matches: [
+          { id: "root", data: { version: 2 } },
+          { id: "page", data: {} },
+        ],
+      });
+    }) as typeof fetch;
+    function Page() {
+      return <span data-testid="param">{useParams().id}</span>;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: Root, page: Page })}
+        initialPayload={{
+          url: "/p/7",
+          chain: ["root", "page"],
+          params: { id: "7" },
+          matches: [
+            { id: "root", data: { version: 1 } },
+            { id: "page", data: {} },
+          ],
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+    expect(app.text("param")).toBe("7");
+    await app.click("count");
+    await app.click("revalidate");
+
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe("/p/7");
+    expect(calls[0].headers["X-Arc-Loaded"]).toBeUndefined();
+    expect(app.text("version")).toBe("2");
+    expect(app.text("count")).toBe("1");
+    await app.unmount();
+  });
+
+  test("in dev mode a server error frame opens the error overlay", async () => {
+    function Page() {
+      return <Link data-testid="go" to="/boom">Go</Link>;
+    }
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === "/_arc/dev/manifest") {
+        return new Response(JSON.stringify({ routes: [], actions: [] }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          kind: "error",
+          error: { message: "panic: nil map", route: "boom", source: "/app/main.go:42", stack: "goroutine 7" },
+        }),
+        { status: 500, headers: { "Content-Type": "application/x-ndjson" } }
+      );
+    }) as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{
+          url: "/p",
+          chain: ["page"],
+          matches: [{ id: "page", data: {} }],
+          dev: { timingMs: { page: 1 }, viteOrigin: "http://localhost:5173" },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("go");
+    await waitForDevTools(".overlay h1");
+
+    const shadow = document.querySelector("arc-devtools")?.shadowRoot;
+    const heading = shadow?.querySelector(".overlay h1")?.textContent;
+    expect(heading).toBe("panic: nil map");
+    expect(shadow?.querySelector(".overlay pre")?.textContent).toBe("goroutine 7");
+    await app.unmount();
+  });
+});
+
+const devInfo = () => ({ timingMs: {}, viteOrigin: "http://localhost:5173" });
+
+const manifestResponse = () =>
+  new Response(JSON.stringify({ routes: [], actions: [] }), {
+    headers: { "Content-Type": "application/json" },
+  });
+
+async function flush() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+describe("review fixes", () => {
+  test("typed useParams throws for a route outside the active chain", async () => {
+    const { useParams: useTypedParams } = createTypedHooks<
+      { home: object; tasks: object },
+      Record<string, never>,
+      { home: Record<string, never>; tasks: { id: string } }
+    >();
+    let caught = "";
+    function Home() {
+      try {
+        useTypedParams("tasks");
+      } catch (err) {
+        caught = (err as Error).message;
+      }
+      return null;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ home: Home })}
+        initialPayload={{ url: "/", chain: ["home"], matches: [{ id: "home", data: {} }] }}
+      />
+    );
+    expect(caught).toBe('useParams("tasks"): route is not in the active chain [home]');
+    await app.unmount();
+  });
+
+  test("a link with a fragment fetches the path and keeps the fragment in the address", async () => {
+    window.history.replaceState(null, "", "/a");
+    const fetched: string[] = [];
+    function Page() {
+      return (
+        <div>
+          <Link data-testid="other" to="/b#comments">Other</Link>
+          <Link data-testid="same" to="/a#top">Same</Link>
+        </div>
+      );
+    }
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      fetched.push(String(input));
+      return ndjson({ kind: "init", url: "/b", chain: ["page"], matches: [{ id: "page", data: {} }] });
+    }) as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/a", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    const same = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => {
+      app.rootEl.querySelector('[data-testid="same"]')!.dispatchEvent(same);
+    });
+    expect(same.defaultPrevented).toBe(false);
+    expect(fetched).toEqual([]);
+
+    await app.click("other");
+    expect(fetched).toEqual(["/b"]);
+    expect(window.location.pathname + window.location.hash).toBe("/b#comments");
+    await app.unmount();
+  });
+
+  test("revalidate keeps the history entry, its state, and the fragment", async () => {
+    window.history.replaceState({ scroll: 120 }, "", "/r#section");
+    function Page() {
+      const { revalidate } = useNavigation();
+      return <button data-testid="revalidate" onClick={() => void revalidate()}>R</button>;
+    }
+    const mockFetch = (async () =>
+      ndjson({ kind: "init", url: "/r", chain: ["page"], matches: [{ id: "page", data: {} }] })) as unknown as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/r", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("revalidate");
+    expect(window.history.state).toEqual({ scroll: 120 });
+    expect(window.location.hash).toBe("#section");
+    await app.unmount();
+  });
+
+  test("in dev mode a failed Defer value with details opens the overlay", async () => {
+    function Page() {
+      return null;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/d", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={(async () => manifestResponse()) as unknown as typeof fetch}
+      />
+    );
+    await act(async () => {
+      window.__ARC_PUSH__?.({
+        kind: "defer",
+        id: 1,
+        ok: false,
+        error: "panic: nil map",
+        dev: { message: "panic: nil map", source: "/app/main.go:9", stack: "goroutine 3" },
+      });
+    });
+    await waitForDevTools(".overlay h1");
+    const shadow = document.querySelector("arc-devtools")?.shadowRoot;
+    expect(shadow?.querySelector(".overlay h1")?.textContent).toBe("panic: nil map");
+    expect(shadow?.querySelector(".overlay pre")?.textContent).toBe("goroutine 3");
+    await app.unmount();
+  });
+
+  test("an aborted navigation is recorded as aborted, not pending", async () => {
+    devTrace.clear();
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => (release = resolve));
+    function Page() {
+      return (
+        <div>
+          <Link data-testid="slow" to="/slow">Slow</Link>
+          <Link data-testid="fast" to="/fast">Fast</Link>
+        </div>
+      );
+    }
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/_arc/dev/manifest") return manifestResponse();
+      if (url === "/slow") {
+        await slow;
+        if (init?.signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      }
+      return ndjson({ kind: "init", url, chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() });
+    }) as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/a", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="slow"]') as HTMLElement).click();
+    });
+    await app.click("fast");
+    await act(async () => {
+      release();
+    });
+    await flush();
+
+    const slowReq = devTrace.list().find((r) => r.target === "/slow");
+    expect(slowReq?.error).toBe("aborted");
+    expect(slowReq?.end).toBeDefined();
+    await app.unmount();
+  });
+
+  test("the head tab keeps metadata of a layout that soft navigation did not reload", async () => {
+    function Root() {
+      return (
+        <div>
+          <Link data-testid="next" to="/b">B</Link>
+          <Outlet />
+        </div>
+      );
+    }
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === "/_arc/dev/manifest") return manifestResponse();
+      return ndjson({
+        kind: "init",
+        url: "/b",
+        chain: ["root", "b"],
+        matches: [{ id: "b", data: {} }],
+        heads: { b: { title: "B" } },
+        dev: devInfo(),
+      });
+    }) as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: Root, a: () => null, b: () => null })}
+        initialPayload={{
+          url: "/a",
+          chain: ["root", "a"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "a", data: {} },
+          ],
+          heads: { root: { title: "Site", description: "From the layout" }, a: { title: "A" } },
+          dev: devInfo(),
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("next");
+    await waitForDevTools(".toggle");
+
+    const shadow = document.querySelector("arc-devtools")!.shadowRoot!;
+    await act(async () => {
+      (shadow.querySelector(".toggle") as HTMLElement).click();
+    });
+    await act(async () => {
+      [...shadow.querySelectorAll(".tabs button")].find((b) => b.textContent === "head")!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true })
+      );
+    });
+    const text = shadow.querySelector(".body")?.textContent ?? "";
+    expect(text).toContain("titleB");
+    expect(text).toContain("descriptionFrom the layout");
+    await app.unmount();
+  });
+});
+
+async function openDevToolsTab(tab: string) {
+  const shadow = (await waitForDevTools(".toggle"))!.getRootNode() as ShadowRoot;
+  await act(async () => {
+    (shadow.querySelector(".toggle") as HTMLElement).click();
+  });
+  await act(async () => {
+    [...shadow.querySelectorAll(".tabs button")].find((b) => b.textContent === tab)!.dispatchEvent(
+      new MouseEvent("click", { bubbles: true })
+    );
+  });
+  return shadow;
+}
+
+describe("closed plan gaps", () => {
+  test("soft navigation updates head tags and keeps fields from the reused layout", async () => {
+    document.head.innerHTML = `<title>A · Site</title><meta name="description" content="Page A">`;
+    function Root() {
+      return (
+        <div>
+          <Link data-testid="next" to="/b">B</Link>
+          <Outlet />
+        </div>
+      );
+    }
+    const mockFetch = (async () =>
+      ndjson({
+        kind: "init",
+        url: "/b",
+        chain: ["root", "b"],
+        matches: [{ id: "b", data: {} }],
+        heads: { b: { ogImage: "https://example.com/b.png" } },
+      })) as unknown as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: Root, a: () => null, b: () => null })}
+        initialPayload={{
+          url: "/a",
+          chain: ["root", "a"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "a", data: {} },
+          ],
+          heads: { root: { title: "Site" }, a: { title: "A · Site", description: "Page A" } },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("next");
+
+    expect(document.title).toBe("Site");
+    expect(document.head.querySelector('meta[name="description"]')).toBeNull();
+    expect(document.head.querySelector('meta[property="og:image"]')?.getAttribute("content")).toBe(
+      "https://example.com/b.png"
+    );
+    await app.unmount();
+  });
+
+  test("the reject control turns resolved Defer values into errors", async () => {
+    function Stats({ promise }: { promise: Promise<number> }) {
+      return <span data-testid="stats">{use(promise)}</span>;
+    }
+    function Page() {
+      const data = useLoaderData<{ count?: Promise<number> }>();
+      return (
+        <div>
+          <Link data-testid="next" to="/next">Next</Link>
+          {data.count && (
+            <Suspense fallback={<span data-testid="stats">loading</span>}>
+              <Stats promise={data.count} />
+            </Suspense>
+          )}
+        </div>
+      );
+    }
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === "/_arc/dev/manifest") return manifestResponse();
+      return ndjson(
+        { kind: "init", url: "/next", chain: ["page"], matches: [{ id: "page", data: { count: { $defer: 1 } } }], dev: devInfo() },
+        { kind: "defer", id: 1, ok: true, value: 3 }
+      );
+    }) as typeof fetch;
+    const original = console.error;
+    console.error = () => {};
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={mockFetch}
+      />
+    );
+    const shadow = await openDevToolsTab("network");
+    const reject = shadow.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    await act(async () => {
+      reject.click();
+    });
+
+    await app.click("next");
+    const heading = await waitForDevTools(".overlay h1");
+    console.error = original;
+    expect(heading?.textContent).toBe("rejected by arc dev tools");
+
+    await act(async () => {
+      reject.click();
+    });
+    await app.unmount();
+  });
+
+  test("the actions playground starts with the input type's zero value", async () => {
+    const manifest = {
+      routes: [],
+      actions: [{ name: "tasks.create", input: "main.CreateTaskInput", output: "main.Out", inputExample: { title: "" } }],
+    };
+    const mockFetch = (async () =>
+      new Response(JSON.stringify(manifest), { headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: () => null })}
+        initialPayload={{ url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={mockFetch}
+      />
+    );
+    const shadow = await openDevToolsTab("actions");
+    let textarea: HTMLTextAreaElement | null = null;
+    for (let i = 0; i < 50 && !textarea; i++) {
+      textarea = shadow.querySelector("textarea");
+      if (!textarea) await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    }
+    expect(textarea?.value).toBe('{\n  "title": ""\n}');
+    await app.unmount();
+  });
+
+  test("the overlay shows the source lines around the panic", async () => {
+    function Page() {
+      return <Link data-testid="go" to="/boom">Go</Link>;
+    }
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === "/_arc/dev/manifest") return manifestResponse();
+      return new Response(
+        JSON.stringify({
+          kind: "error",
+          error: {
+            message: "panic: nil map",
+            location: "/app/main.go:42",
+            snippet: { file: "/app/main.go", line: 42, first: 41, lines: ["a := m", "m[k] = 1", "return a"] },
+          },
+        }),
+        { status: 500, headers: { "Content-Type": "application/x-ndjson" } }
+      );
+    }) as typeof fetch;
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await app.click("go");
+    const highlighted = await waitForDevTools(".overlay .snippet .hl");
+    expect(highlighted?.textContent).toBe("42m[k] = 1");
+    await app.unmount();
   });
 });

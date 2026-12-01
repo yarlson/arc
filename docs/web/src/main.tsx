@@ -8,6 +8,7 @@ import routingMd from "../../routing-and-loaders.md?raw";
 import streamingMd from "../../streaming-defer.md?raw";
 import actionsMd from "../../actions-and-csrf.md?raw";
 import typegenMd from "../../typegen-and-vite.md?raw";
+import devToolsMd from "../../dev-tools.md?raw";
 import deploymentMd from "../../deployment.md?raw";
 
 interface DocPage {
@@ -22,6 +23,7 @@ const PAGES: DocPage[] = [
   { id: "streaming-defer", title: "Streaming Defer[T]", content: streamingMd },
   { id: "actions-and-csrf", title: "Actions & CSRF", content: actionsMd },
   { id: "typegen-and-vite", title: "Typegen & Vite", content: typegenMd },
+  { id: "dev-tools", title: "Dev Server & Dev Tools", content: devToolsMd },
   { id: "deployment", title: "Deployment", content: deploymentMd },
 ];
 

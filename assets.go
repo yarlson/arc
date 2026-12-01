@@ -49,17 +49,24 @@ func WithAssets(fsys fs.FS) Option {
 // WithDevServer configures Vite dev server HMR asset URLs for local development.
 func WithDevServer(origin, entryModule string) Option {
 	return func(a *App) {
-		origin = strings.TrimRight(origin, "/")
-		if origin == "" {
-			return
-		}
-		a.devServerURL = origin
-		a.entryCSS = nil
-		if entryModule == "" {
-			entryModule = "src/main.tsx"
-		}
-		a.entryJS = origin + "/" + strings.TrimLeft(entryModule, "/")
+		a.enableDevServer(origin, entryModule)
 	}
+}
+
+func (a *App) enableDevServer(origin, entryModule string) {
+	origin = strings.TrimRight(origin, "/")
+	if origin == "" {
+		return
+	}
+	if a.devServerURL == "" {
+		a.mux.HandleFunc("GET /_arc/dev/manifest", a.handleDevManifest)
+	}
+	a.devServerURL = origin
+	a.entryCSS = nil
+	if entryModule != "" {
+		a.devEntry = strings.TrimLeft(entryModule, "/")
+	}
+	a.entryJS = origin + "/" + a.devEntry
 }
 
 func readViteManifest(fsys fs.FS) (string, []string, bool) {

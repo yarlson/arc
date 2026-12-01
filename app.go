@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const defaultMaxActionBytes int64 = 1 << 20 // 1 MiB
@@ -24,8 +26,10 @@ type App struct {
 	entryJS        string
 	entryCSS       []string
 	devServerURL   string
+	devEntry       string
 	maxActionBytes int64
 	csrf           *http.CrossOriginProtection
+	logger         *slog.Logger
 }
 
 // Option configures an App instance.
@@ -48,6 +52,16 @@ func WithMaxActionBytes(limit int64) Option {
 	}
 }
 
+// WithLogger sets the logger that receives loader, deferred value, and action
+// failures. The default is slog.Default().
+func WithLogger(logger *slog.Logger) Option {
+	return func(a *App) {
+		if logger != nil {
+			a.logger = logger
+		}
+	}
+}
+
 // New constructs an App using Go's standard ServeMux and CrossOriginProtection.
 func New(opts ...Option) *App {
 	a := &App{
@@ -56,8 +70,10 @@ func New(opts ...Option) *App {
 		routesByID:     make(map[string]*Route),
 		actionsByName:  make(map[string]registeredAction),
 		entryJS:        "/assets/entry.js",
+		devEntry:       "src/main.tsx",
 		maxActionBytes: defaultMaxActionBytes,
 		csrf:           http.NewCrossOriginProtection(),
+		logger:         slog.Default(),
 	}
 	a.mux.HandleFunc("POST /_arc/action/{name}", a.handleAction)
 	for _, opt := range opts {
@@ -100,6 +116,7 @@ var shellTmpl = template.Must(template.New("arc-shell").Parse(`<!doctype html>
   <link rel="stylesheet" href="{{.}}">
   {{- end}}
   {{- if .DevOrigin}}
+  <script type="module">import RefreshRuntime from "{{.DevOrigin}}/@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>(type)=>type;window.__vite_plugin_react_preamble_installed__=true;</script>
   <script type="module" src="{{.DevOrigin}}/@vite/client"></script>
   {{- else if .EntryJS}}
   <link rel="modulepreload" href="{{.EntryJS}}">
@@ -140,16 +157,17 @@ func parseLoadedHeader(raw string) map[string]bool {
 }
 
 func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
+	start := time.Now()
 	isNDJSON := wantsNDJSON(r)
 	var skip map[string]bool
 	if isNDJSON {
 		skip = parseLoadedHeader(r.Header.Get("X-Arc-Loaded"))
 	}
 
-	stream, sctx := newDeferStream(r.Context())
+	stream, sctx := a.newDeferStream(r.Context())
 	defer stream.cancel()
 
-	matches, chainIDs, head, err := runChain(sctx, r, leaf, skip)
+	res, err := runChain(sctx, r, leaf, skip)
 	if err != nil {
 		stream.abort()
 		var redir *RedirectError
@@ -170,23 +188,27 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 			http.Redirect(w, r, target, redir.Code)
 			return
 		}
-		http.Error(w, "loader error", http.StatusInternalServerError)
+		a.writeLoaderError(w, r, isNDJSON, err)
 		return
 	}
 	stream.closeWhenDone()
 
+	if a.devMode() {
+		a.logger.Info("arc: page", "method", r.Method, "path", r.URL.Path, "ndjson", isNDJSON,
+			"loaders", time.Since(start), "timing_ms", res.timingMS)
+	}
 	if isNDJSON {
-		a.writeNDJSONRoute(w, r, stream, matches, chainIDs, head)
+		a.writeNDJSONRoute(w, r, stream, res)
 		return
 	}
-	a.writeHTMLRoute(w, r, stream, matches, chainIDs, head)
+	a.writeHTMLRoute(w, r, stream, res)
 }
 
 func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf *Route) {
-	stream, sctx := newDeferStream(r.Context())
+	stream, sctx := a.newDeferStream(r.Context())
 	defer stream.cancel()
 
-	matches, chainIDs, head, err := runChain(sctx, r, leaf, nil)
+	res, err := runChain(sctx, r, leaf, nil)
 	if err != nil {
 		stream.abort()
 		var redir *RedirectError
@@ -198,6 +220,12 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 				})
 				_ = http.NewResponseController(w).Flush()
 			}
+			return
+		}
+		f := a.logFailure("arc: loader failed", r, err)
+		if a.devMode() {
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "error", "error": withSnippet(f)})
+			_ = http.NewResponseController(w).Flush()
 		}
 		return
 	}
@@ -205,30 +233,61 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
-	if err := enc.Encode(map[string]any{
-		"kind":    "init",
-		"url":     r.URL.RequestURI(),
-		"chain":   chainIDs,
-		"matches": matches,
-		"title":   head.Title,
-	}); err != nil {
+	if err := enc.Encode(a.initPayload(r, res, true)); err != nil {
 		return
 	}
 	_ = rc.Flush()
 	streamNDJSONDefers(r.Context(), w, rc, enc, stream)
 }
 
-func (a *App) writeNDJSONRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, matches []matchPayload, chainIDs []string, head Head) {
+// headPayload is the client encoding of Head. Head itself keeps the default
+// encoding that apps may already depend on.
+type headPayload struct {
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Canonical   string `json:"canonical,omitempty"`
+	OGTitle     string `json:"ogTitle,omitempty"`
+	OGImage     string `json:"ogImage,omitempty"`
+}
+
+func headPayloads(heads map[string]Head) map[string]headPayload {
+	out := make(map[string]headPayload, len(heads))
+	for id, h := range heads {
+		out[id] = headPayload(h)
+	}
+	return out
+}
+
+// initPayload builds the route state the client mounts. NDJSON frames carry
+// kind and title; the inline HTML payload does not, because Go renders <head>.
+func (a *App) initPayload(r *http.Request, res chainResult, frame bool) map[string]any {
+	p := map[string]any{
+		"url":     r.URL.RequestURI(),
+		"chain":   res.chainIDs,
+		"matches": res.matches,
+		"params":  res.params,
+		// Per-route metadata lets the client update <head> on soft navigation,
+		// including fields from layouts that the request did not reload.
+		"heads": headPayloads(res.heads),
+	}
+	if frame {
+		p["kind"] = "init"
+		p["title"] = res.head.Title
+	}
+	if a.devMode() {
+		p["dev"] = map[string]any{
+			"timingMs":   res.timingMS,
+			"viteOrigin": a.devServerURL,
+		}
+	}
+	return p
+}
+
+func (a *App) writeNDJSONRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult) {
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	enc := json.NewEncoder(w)
-	if err := enc.Encode(map[string]any{
-		"kind":    "init",
-		"url":     r.URL.RequestURI(),
-		"chain":   chainIDs,
-		"matches": matches,
-		"title":   head.Title,
-	}); err != nil {
+	if err := enc.Encode(a.initPayload(r, res, true)); err != nil {
 		return
 	}
 	_ = rc.Flush()
@@ -252,12 +311,8 @@ func streamNDJSONDefers(ctx context.Context, w http.ResponseWriter, rc *http.Res
 	}
 }
 
-func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, matches []matchPayload, chainIDs []string, head Head) {
-	initJSON, err := safeScriptJSON(map[string]any{
-		"url":     r.URL.RequestURI(),
-		"chain":   chainIDs,
-		"matches": matches,
-	})
+func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult) {
+	initJSON, err := safeScriptJSON(a.initPayload(r, res, false))
 	if err != nil {
 		stream.abort()
 		http.Error(w, "failed to serialize loader state", http.StatusInternalServerError)
@@ -273,7 +328,7 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 
 	rc := http.NewResponseController(w)
 	if err := shellTmpl.Execute(w, map[string]any{
-		"Head":      head,
+		"Head":      res.head,
 		"EntryJS":   a.entryJS,
 		"CSS":       a.entryCSS,
 		"DevOrigin": a.devServerURL,

@@ -11,6 +11,7 @@ It brings the Remix and TanStack Start model to Go: nested route loaders, stream
 - **Nested layouts and soft navigation:** React 19 renders the entire UI through `<ArcProvider>`, `<Outlet>`, `<Link>`, and `<Form>`. Route transitions send `X-Arc-Loaded` so Go skips unchanged root loaders while React keeps mounted layout state intact.
 - **Typed actions with CSRF protection:** `POST /_arc/action/{name}` runs behind `http.CrossOriginProtection` and `http.MaxBytesReader`. `arc.ActionError` returns HTTP 422 for user-facing errors, while unexpected errors return HTTP 500. Successful actions revalidate active loaders in the same NDJSON response, or return `303 See Other` when JavaScript is disabled.
 - **Zero-AST TypeScript codegen and Vite plugin:** `app.WriteTypesFile` uses `reflect.TypeFor` (<1 ms) to generate `ArcRoutes` and `ArcActions`, mapping `arc.Defer[T]` to `Promise<T>`. `@yarlson/arc/vite` regenerates types automatically when `.go` files change during `vite dev`.
+- **One-command dev server (next release):** `arc new` scaffolds a project. `arc dev` serves Go and Vite on one port, rebuilds Go on save, holds requests while the server restarts, and reloads loader data without losing React state. In dev mode, an error overlay shows Go build errors and loader panics with stack traces, and a dev tools panel shows routes, loader timings, `Defer[T]` arrival, actions, and `<head>` tags.
 
 ## Request Lifecycle
 
@@ -113,6 +114,7 @@ Read the guides in [`docs/`](docs/) or browse the web docs at [yarlson.github.io
 - [Streaming with `Defer[T]`](docs/streaming-defer.md)
 - [Actions and CSRF Protection](docs/actions-and-csrf.md)
 - [Typegen and Vite Integration](docs/typegen-and-vite.md)
+- [Dev Server and Dev Tools](docs/dev-tools.md)
 - [Deployment](docs/deployment.md)
 
 ## Agentic Experience (AX)
@@ -138,8 +140,8 @@ make help            # List all targets
 make check           # Run all tests, typechecks, example builds, and web docs build
 make test            # Run Go (CGO_ENABLED=0, -race, vet) and client tests
 make build-examples  # Build Vite bundles and static CGO_ENABLED=0 binaries in bin/
-make dev-tasks       # Start Go + Vite HMR for examples/tasks
-make dev-blog        # Start Go + Vite HMR for examples/blog
+make dev-tasks       # Start arc dev (Go live reload + Vite HMR) for examples/tasks
+make dev-blog        # Start arc dev (Go live reload + Vite HMR) for examples/blog
 make dev-docs        # Start the web documentation site locally
 ```
 

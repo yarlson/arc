@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"embed"
-	"flag"
 	"fmt"
 	"io/fs"
 	"log"
@@ -61,7 +60,7 @@ type taskStore struct {
 	tasks []Task
 }
 
-func newApp(devOrigin string) *arc.App {
+func newApp() *arc.App {
 	store := &taskStore{
 		tasks: []Task{
 			{ID: "t-1", Title: "Ship single-binary Go + React app", Done: true, CreatedAt: time.Now().UTC()},
@@ -70,9 +69,7 @@ func newApp(devOrigin string) *arc.App {
 	}
 
 	var opts []arc.Option
-	if devOrigin != "" {
-		opts = append(opts, arc.WithDevServer(devOrigin, "src/main.tsx"))
-	} else if sub, err := fs.Sub(embeddedDist, "web/dist"); err == nil {
+	if sub, err := fs.Sub(embeddedDist, "web/dist"); err == nil {
 		opts = append(opts, arc.WithAssets(sub))
 	}
 
@@ -144,19 +141,7 @@ func newApp(devOrigin string) *arc.App {
 }
 
 func main() {
-	addr := flag.String("addr", ":8080", "HTTP listen address")
-	devOrigin := flag.String("dev", "", "Vite dev server origin (e.g. http://localhost:5173)")
-	typegenPath := flag.String("typegen", "", "Write generated TypeScript types to path and exit")
-	flag.Parse()
-
-	app := newApp(*devOrigin)
-	if *typegenPath != "" {
-		if err := app.WriteTypesFile(*typegenPath); err != nil {
-			log.Fatalf("typegen failed: %v", err)
-		}
-		return
+	if err := newApp().Run(":8080"); err != nil {
+		log.Fatal(err)
 	}
-
-	log.Printf("arc tasks listening on %s", *addr)
-	log.Fatal(http.ListenAndServe(*addr, app.Handler()))
 }

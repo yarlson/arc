@@ -7,18 +7,18 @@ export interface ArcViteOptions {
   entry?: string;
   /** Output directory for Vite production build (default: "dist"). */
   outDir?: string;
-  /** Go server origin for dev proxy (default: "http://localhost:8080"). */
+  /** Go server origin for the dev proxy and the browser redirect (default: $ARC_GO_ORIGIN or "http://localhost:8080"). */
   goOrigin?: string;
+  /** Load the arc dev tools and error overlay in `vite dev` (default: true). Production builds never include them. */
+  devtools?: boolean;
 }
 
+/** A Vite plugin. Vite calls the hooks; application code does not. */
 export function arcVite(options?: ArcViteOptions): {
   name: string;
-  config?: (config: Record<string, unknown>, env: { command: string }) => Record<string, unknown>;
-  buildStart?: () => Promise<void> | void;
-  configureServer?: (server: {
-    watcher: {
-      add: (paths: string | string[]) => void;
-      on: (event: string, cb: (file: string) => void) => void;
-    };
-  }) => void;
+  config(config: unknown, env: unknown): Record<string, unknown>;
+  configResolved(config: unknown): void;
+  transform(code: string, id: string): { code: string; map: null } | null;
+  buildStart(): Promise<void>;
+  configureServer(server: unknown): void;
 };

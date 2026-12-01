@@ -10,6 +10,8 @@ export interface DeferFrame {
   ok: boolean;
   value?: unknown;
   error?: string;
+  /** Failure details. The Go server sends them only in dev mode. */
+  dev?: { message: string; route?: string; source?: string; stack?: string };
 }
 
 export class DeferStore {

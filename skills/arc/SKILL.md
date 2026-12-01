@@ -1,11 +1,11 @@
 ---
 name: arc
-description: Build fullstack Go (CGO_ENABLED=0) + React 19 apps with github.com/yarlson/arc and @yarlson/arc. Use when creating or modifying arc routes, nested layouts, Defer[T] streaming loaders, typed CSRF-protected actions, reflect TypeScript typegen, or Vite embedded asset builds.
+description: Build fullstack Go (CGO_ENABLED=0) + React 19 apps with github.com/yarlson/arc and @yarlson/arc. Use when creating or modifying arc routes, nested layouts, Defer[T] streaming loaders, typed CSRF-protected actions, reflect TypeScript typegen, Vite embedded asset builds, or the arc dev server and dev tools.
 ---
 
 # arc
 
-`arc` pairs a pure-Go 1.27 (`CGO_ENABLED=0`, zero external Go dependencies) backend with a React 19 frontend compiled by Vite and embedded via `//go:embed`.
+`arc` pairs a stdlib-first Go 1.27 (`CGO_ENABLED=0`) backend with a React 19 frontend compiled by Vite and embedded via `//go:embed`.
 
 ## Install
 
@@ -13,6 +13,20 @@ description: Build fullstack Go (CGO_ENABLED=0) + React 19 apps with github.com/
 go get github.com/yarlson/arc@v0.1.0
 npm install @yarlson/arc@^0.1.0 react@^19 react-dom@^19
 ```
+
+## Develop
+
+Not in v0.1.0: `arc new`, `arc dev`, `arc build`, `arc doctor`, `App.Run`, the error overlay, and the dev tools need the next release of `github.com/yarlson/arc` and `@yarlson/arc`. With v0.1.0, run `go run . -dev http://localhost:5173` and `vite` in two terminals.
+
+```bash
+go run github.com/yarlson/arc/cmd/arc@latest new hello   # scaffold a project
+go get -tool github.com/yarlson/arc/cmd/arc
+go tool arc dev      # Go and Vite on one port (127.0.0.1:8080), rebuilds Go on save, keeps React state
+go tool arc doctor   # check toolchain, frontend install, dist/, generated types, and defineRoutes keys
+go tool arc build    # typegen, vite build, tsc, CGO_ENABLED=0 go build -o bin/<name>
+```
+
+`arc dev` requires `main.go` to accept `-addr`, `-dev`, and `-typegen`; `log.Fatal(app.Run(":8080"))` provides all three. In dev mode the browser shows an error overlay for Go build errors and loader, action, and `Defer[T]` failures, and an **arc** dev tools panel that `arcVite` loads only in `vite dev`. Production responses and bundles never include them.
 
 ## Go Backend Pattern
 
@@ -92,8 +106,9 @@ createRoot(document.getElementById("root")!).render(<ArcProvider routes={routes}
 
 1. **No JS on the backend:** Never add a Node/Bun sidecar or embedded JS engine (`goja`, V8) for `arc` apps. Go renders dynamic `<head>` SEO/OpenGraph tags; React mounts `#root` via `createRoot` from inline `window.__ARC_INIT__`.
 2. **Always commit `web/dist/.gitkeep`** (unignored in `.gitignore`) so `//go:embed all:web/dist` compiles before `vite build` runs.
-3. **Re-run `-typegen` after changing Go structs** (or let `arcVite` run it automatically on `.go` saves during `vite dev`).
+3. **Re-run `-typegen` after changing Go structs** (or let `arc dev` or `arcVite` run it on `.go` saves). After the next release, check it in CI with `go tool arc typegen -check`.
 4. **Use `<Form action="name">` for HTML forms** (submits `application/x-www-form-urlencoded` so checkboxes/numbers coerce identically with or without JS) and `useAction("name")` for JSON RPC calls.
+5. **Read parent layout data with `useLoaderData("routeID")`** (next release; in v0.1.0 the argument is ignored and the hook returns the calling route's data); the route must be in the active chain. Every route ID that Go registers needs a component in `defineRoutes`.
 
 ## Verification
 

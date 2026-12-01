@@ -28,6 +28,37 @@ Running `go run . -typegen web/src/arc.gen.ts` emits interfaces in under 1 ms:
 | `arc.Defer[T]` | `Promise<T>` |
 | anonymous embedded struct | flattened fields |
 
+> **Unreleased.** This needs a release of `github.com/yarlson/arc` and `@yarlson/arc` newer than v0.1.0. It is not in v0.1.0.
+
+The file also contains `ArcParams`, the path parameters of each route, and `ArcPath`, a template literal type that matches the URL of every page:
+
+```ts
+export interface ArcParams {
+  "project": { id: string };
+  "tasks": { id: string };
+}
+
+export type ArcPath = `/` | `/projects/${string}/tasks`;
+```
+
+## Typed Hooks and Components
+
+> **Unreleased.** This needs a release of `github.com/yarlson/arc` and `@yarlson/arc` newer than v0.1.0. It is not in v0.1.0.
+
+Pass the generated types to `createTypedHooks`:
+
+```tsx
+const { useLoaderData, useAction, useParams, Link, Form } =
+  createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
+
+const project = useLoaderData("project"); // ProjectData, also from a child route
+const { id } = useParams("tasks");        // { id: string }
+<Link to={`/projects/${id}/settings`}>Settings</Link> // must match ArcPath, optionally with ?query or #hash
+<Form action="tasks.create">…</Form>       // must be a key of ArcActions
+```
+
+`ArcParams` and `ArcPath` are optional. `createTypedHooks<ArcRoutes, ArcActions>()` still works.
+
 ## Automatic Dev Sync with `arcVite`
 
 ```ts
@@ -45,4 +76,8 @@ export default defineConfig({
 });
 ```
 
-During `vite dev`, saving any `.go` file in `goDir` triggers `-typegen` automatically. During `vite build`, `arcVite` generates fresh types first and emits `.vite/manifest.json` + hashed assets into `dist/`.
+During `vite dev`, creating, changing, or deleting a `.go` file in `goDir` runs `-typegen` once per burst of saves. Test files do not trigger it. During `vite build`, `arcVite` generates fresh types first and emits `.vite/manifest.json` + hashed assets into `dist/`.
+
+In dev, `arcVite` also sets `server.origin` so that CSS asset URLs point at Vite, and redirects a browser that opens the Vite port to `goOrigin`. Typegen always builds for the machine it runs on, even when `GOOS` or `GOARCH` are set. [`arc dev` and `arc build`](dev-tools.md) run typegen themselves and set `ARC_SKIP_TYPEGEN=1`, so the plugin skips it.
+
+To check in CI that `arc.gen.ts` matches the Go types, run `go tool arc typegen -check`.

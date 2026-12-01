@@ -1,0 +1,38 @@
+import { createRoot } from "react-dom/client";
+import { ArcProvider, Outlet, createTypedHooks, defineRoutes } from "@yarlson/arc";
+import type { ArcActions, ArcParams, ArcPath, ArcRoutes } from "./arc.gen";
+
+const { useLoaderData, useAction } = createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
+
+function Root() {
+  return (
+    <main style={{ fontFamily: "system-ui, sans-serif", margin: "2rem auto", maxWidth: 640 }}>
+      <Outlet />
+    </main>
+  );
+}
+
+function Home() {
+  const data = useLoaderData("home");
+  const greet = useAction("greet");
+  return (
+    <>
+      <h1>{data.message}</h1>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const name = new FormData(e.currentTarget).get("name");
+          void greet.submit({ name: typeof name === "string" ? name : "" });
+        }}
+      >
+        <input name="name" placeholder="Your name" /> <button disabled={greet.pending}>Greet</button>
+      </form>
+      {greet.error && <p role="alert">{greet.error}</p>}
+      {greet.data && <p>{greet.data.greeting}</p>}
+    </>
+  );
+}
+
+const routes = defineRoutes({ root: Root, home: Home });
+
+createRoot(document.getElementById("root")!).render(<ArcProvider routes={routes} />);

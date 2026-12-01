@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -23,12 +24,20 @@ type tsEmitter struct {
 	defs     map[reflect.Type]string
 }
 
+// reservedTSNames are the names WriteTypes declares itself. Go types with
+// these names get a numeric suffix instead.
+var reservedTSNames = []string{"ArcRoutes", "ArcActions", "ArcParams", "ArcPath"}
+
 func newTSEmitter() *tsEmitter {
-	return &tsEmitter{
+	e := &tsEmitter{
 		named:    make(map[reflect.Type]string),
 		usedName: make(map[string]int),
 		defs:     make(map[reflect.Type]string),
 	}
+	for _, name := range reservedTSNames {
+		e.usedName[name] = 1
+	}
+	return e
 }
 
 func (e *tsEmitter) tsType(t reflect.Type) string {
@@ -200,7 +209,24 @@ func (a *App) WriteTypes(w io.Writer) error {
 	for i, act := range a.actions {
 		fmt.Fprintf(&buf, "  %q: { input: %s; output: %s };\n", act.name, actionInTypes[i], actionOutTypes[i])
 	}
-	buf.WriteString("}\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("export interface ArcParams {\n")
+	for _, rt := range a.routes {
+		fmt.Fprintf(&buf, "  %q: %s;\n", rt.ID, paramsTSType(rt.Pattern))
+	}
+	buf.WriteString("}\n\n")
+
+	var paths []string
+	for _, rt := range a.routes {
+		if p := patternTSPath(rt.Pattern); !rt.IsLayout && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		paths = []string{"never"}
+	}
+	fmt.Fprintf(&buf, "export type ArcPath = %s;\n", strings.Join(paths, " | "))
 
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -216,4 +242,39 @@ func (a *App) WriteTypesFile(path string) error {
 		return err
 	}
 	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
+func paramsTSType(pattern string) string {
+	var fields []string
+	for segment := range strings.SplitSeq(pattern, "/") {
+		if name, ok := pathWildcard(segment); ok {
+			fields = append(fields, formatTSPropName(name)+": string")
+		}
+	}
+	if len(fields) == 0 {
+		return "Record<string, never>"
+	}
+	return "{ " + strings.Join(fields, "; ") + " }"
+}
+
+// patternTSPath converts a ServeMux page pattern to a TypeScript template
+// literal type: "/projects/{id}/tasks" becomes `/projects/${string}/tasks`.
+// A trailing slash matches every path below it, and "{$}" matches only the
+// path that ends at the slash.
+func patternTSPath(pattern string) string {
+	exact := strings.HasSuffix(pattern, "/{$}")
+	trimmed := strings.TrimSuffix(pattern, "{$}")
+	segments := strings.Split(trimmed, "/")
+	for i, segment := range segments {
+		if _, ok := pathWildcard(segment); ok {
+			segments[i] = "${string}"
+			continue
+		}
+		segments[i] = strings.NewReplacer("\\", "\\\\", "`", "\\`", "${", "\\${").Replace(segment)
+	}
+	path := strings.Join(segments, "/")
+	if !exact && strings.HasSuffix(trimmed, "/") {
+		path += "${string}"
+	}
+	return "`" + path + "`"
 }
