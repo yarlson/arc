@@ -6,7 +6,7 @@ It brings the Remix and TanStack Start model to Go: nested route loaders, stream
 
 ## Features
 
-- **Pure Go 1.27 backend:** Uses only the Go standard library (`net/http.ServeMux`, `http.CrossOriginProtection`, `http.ResponseController`, and `reflect`) with `CGO_ENABLED=0` and zero external Go dependencies.
+- **Stdlib-first Go 1.27 backend:** Built on the Go standard library (`net/http.ServeMux`, `http.CrossOriginProtection`, `http.ResponseController`, and `reflect`) with `CGO_ENABLED=0`. External Go dependencies are added only where they remove real complexity.
 - **No initial fetch waterfall:** On `GET`, Go runs matched route loaders in parallel and renders dynamic `<head>` SEO and OpenGraph tags. It embeds `window.__ARC_INIT__` in the HTML and streams `<script>__ARC_PUSH__(...)</script>` chunks as `arc.Defer[T]` goroutines finish.
 - **Nested layouts and soft navigation:** React 19 renders the entire UI through `<ArcProvider>`, `<Outlet>`, `<Link>`, and `<Form>`. Route transitions send `X-Arc-Loaded` so Go skips unchanged root loaders while React keeps mounted layout state intact.
 - **Typed actions with CSRF protection:** `POST /_arc/action/{name}` runs behind `http.CrossOriginProtection` and `http.MaxBytesReader`. `arc.ActionError` returns HTTP 422 for user-facing errors, while unexpected errors return HTTP 500. Successful actions revalidate active loaders in the same NDJSON response, or return `303 See Other` when JavaScript is disabled.

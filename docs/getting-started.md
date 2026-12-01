@@ -1,6 +1,6 @@
 # Getting Started
 
-`arc` pairs a pure-Go (`CGO_ENABLED=0`, zero external dependencies) backend with a React 19 frontend. Vite compiles the frontend at build time, and Go embeds the resulting assets into one static binary.
+`arc` pairs a stdlib-first, pure-Go (`CGO_ENABLED=0`) backend with a React 19 frontend. Vite compiles the frontend at build time, and Go embeds the resulting assets into one static binary.
 
 ## Prerequisites
 
