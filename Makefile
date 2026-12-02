@@ -27,8 +27,8 @@ build-examples: ## Build frontend assets and single-binary CGO_ENABLED=0 example
 	CGO_ENABLED=0 go build -o bin/tasks ./examples/tasks
 	CGO_ENABLED=0 go build -o bin/blog ./examples/blog
 
-build-docs: ## Typecheck and build the static web docs site
-	cd docs/web && bun install --frozen-lockfile && bun run typecheck && bun run build
+build-docs: ## Typecheck and build the VitePress docs site, llms.txt, and Markdown copies
+	cd docs && bun install --frozen-lockfile && bun run typecheck && bun run build
 
 dev-tasks: ## Run tasks example with arc dev on :8080 (Go live reload + Vite HMR)
 	go run ./cmd/arc dev -pkg ./examples/tasks -web examples/tasks/web -addr 127.0.0.1:8080
@@ -37,4 +37,4 @@ dev-blog: ## Run blog example with arc dev on :8081 (Go live reload + Vite HMR)
 	go run ./cmd/arc dev -pkg ./examples/blog -web examples/blog/web -addr 127.0.0.1:8081
 
 dev-docs: ## Run the web docs site locally
-	cd docs/web && bun run dev
+	cd docs && bun run dev

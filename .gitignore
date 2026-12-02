@@ -1,7 +1,7 @@
 node_modules/
 dist/
 bin/
-docs/web/public/
+docs/.vitepress/cache/
 !examples/*/web/dist/.gitkeep
 *.log
 .DS_Store
