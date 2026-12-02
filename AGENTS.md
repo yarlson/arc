@@ -24,7 +24,7 @@ Instructions for coding agents working in `github.com/yarlson/arc`.
 - `client/` — `@yarlson/arc` React 19 runtime, the `@yarlson/arc/devtools` subpath (`devtools.tsx`, `devtrace.ts`; registers itself with the router), and the `@yarlson/arc/vite` plugin, which imports the dev tools only in `vite dev`. The core router must not import the dev tools, so production bundles stay free of them.
 - `examples/tasks/`, `examples/blog/` — standalone single-binary example apps with E2E tests.
 - `docs/` — canonical markdown guides (single source of truth). They must read well on GitHub, so keep the H1 as the title and link other guides as `guide.md`.
-- `docs/.vitepress/` — VitePress docs site for GitHub Pages. `pages.ts` lists the guides in order; the build also writes `llms.txt`, `llms-full.txt`, `SKILL.md`, and a Markdown copy of each guide. A dead link fails the build.
+- `docs/.vitepress/` — VitePress docs site for GitHub Pages. `theme/` holds the arc brand styling and the home page (`ArcHome.vue`); logo files are in `docs/public/brand/`. `pages.ts` lists the guides in order; the build also writes `llms.txt`, `llms-full.txt`, `SKILL.md`, and a Markdown copy of each guide. A dead link fails the build.
 - `skills/arc/SKILL.md` — installable Agent Skill for building apps with `arc`.
 
 ## Verification

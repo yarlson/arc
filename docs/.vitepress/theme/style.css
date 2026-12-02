@@ -1,0 +1,261 @@
+/* arc identity: black ink on light paper, international orange as the one accent, Jost and IBM Plex Mono. */
+
+:root {
+  --arc-ink: #000000;
+  --arc-text: #1f1f1d;
+  --arc-muted: #66635c;
+  --arc-paper: #f6f4ef;
+  --arc-paper-deep: #ece9e1;
+  --arc-rule: #d9d5cb;
+  --arc-orange: #ff4f00;
+  --arc-code-bg: #0d0d0c;
+  --arc-code-text: #ece9e1;
+
+  --vp-font-family-base: "Jost Variable", "Jost", ui-sans-serif, system-ui, sans-serif;
+  --vp-font-family-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+
+  --vp-c-bg: var(--arc-paper);
+  --vp-c-bg-alt: var(--arc-paper);
+  --vp-c-bg-elv: var(--arc-paper);
+  --vp-c-bg-soft: var(--arc-paper-deep);
+  --vp-c-text-1: var(--arc-text);
+  --vp-c-text-2: var(--arc-muted);
+  --vp-c-text-3: var(--arc-muted);
+  --vp-c-divider: var(--arc-rule);
+  --vp-c-gutter: var(--arc-rule);
+  --vp-c-border: var(--arc-rule);
+
+  --vp-c-brand-1: var(--arc-ink);
+  --vp-c-brand-2: var(--arc-ink);
+  --vp-c-brand-3: var(--arc-ink);
+  --vp-c-brand-soft: rgba(255, 79, 0, 0.12);
+
+  --vp-button-brand-border: var(--arc-ink);
+  --vp-button-brand-bg: var(--arc-ink);
+  --vp-button-brand-text: var(--arc-paper);
+  --vp-button-brand-hover-border: var(--arc-ink);
+  --vp-button-brand-hover-bg: var(--arc-ink);
+  --vp-button-brand-hover-text: var(--arc-paper);
+  --vp-button-alt-border: var(--arc-ink);
+  --vp-button-alt-bg: transparent;
+  --vp-button-alt-text: var(--arc-ink);
+  --vp-button-alt-hover-border: var(--arc-ink);
+  --vp-button-alt-hover-bg: var(--arc-paper-deep);
+  --vp-button-alt-hover-text: var(--arc-ink);
+
+  --vp-code-bg: var(--arc-paper-deep);
+  --vp-code-color: var(--arc-ink);
+  --vp-code-block-bg: var(--arc-code-bg);
+  --vp-code-block-color: var(--arc-code-text);
+  --vp-code-copy-code-bg: #1c1c1a;
+  --vp-code-copy-code-hover-bg: #262624;
+  --vp-code-lang-color: #8d8a82;
+  --vp-code-line-height: 1.65;
+  --vp-code-font-size: 0.86em;
+
+  --vp-nav-bg-color: var(--arc-paper);
+  --vp-sidebar-bg-color: var(--arc-paper);
+  --vp-local-nav-bg-color: var(--arc-paper);
+}
+
+.dark {
+  --arc-ink: #f3f1ec;
+  --arc-text: #e4e1da;
+  --arc-muted: #9c988f;
+  --arc-paper: #0f0f0e;
+  --arc-paper-deep: #1a1a18;
+  --arc-rule: #2b2a27;
+  --arc-orange: #ff6a26;
+  --arc-code-bg: #171715;
+
+  --vp-c-brand-soft: rgba(255, 106, 38, 0.16);
+  --vp-code-copy-code-bg: #22221f;
+  --vp-code-copy-code-hover-bg: #2c2c29;
+}
+
+body {
+  font-size: 17px;
+  font-feature-settings: "kern", "liga";
+}
+
+/* Navigation */
+
+.VPNavBarTitle .logo {
+  height: 25px;
+}
+
+.VPNavBar.has-sidebar .content-body,
+.VPNavBar .divider-line {
+  background-color: var(--arc-paper);
+}
+
+/* Sidebar: guides are a reading order, so they are numbered; the current guide's number is orange. */
+
+.VPSidebar {
+  border-right: 1px solid var(--arc-rule);
+}
+
+.VPSidebarItem.level-0 > .item > .text {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--arc-ink);
+}
+
+.VPSidebarItem.level-0 > .items {
+  counter-reset: guide;
+}
+
+.VPSidebarItem.level-1 {
+  counter-increment: guide;
+}
+
+.VPSidebarItem.level-1 > .item {
+  position: relative;
+  padding-left: 30px;
+}
+
+.VPSidebarItem.level-1 > .item::before {
+  content: counter(guide);
+  position: absolute;
+  left: 0;
+  top: 0;
+  line-height: 32px;
+  font-family: var(--vp-font-family-mono);
+  font-size: 12px;
+  color: var(--arc-muted);
+}
+
+.VPSidebarItem.level-1 > .item > .link > .text {
+  font-size: 15px;
+  font-weight: 450;
+  color: var(--arc-text);
+}
+
+.VPSidebarItem.level-1.is-active > .item > .link > .text {
+  color: var(--arc-ink);
+  font-weight: 600;
+}
+
+.VPSidebarItem.level-1.is-active > .item::before {
+  color: var(--arc-orange);
+  font-weight: 500;
+}
+
+/* Guide typography */
+
+.vp-doc h1,
+.vp-doc h2,
+.vp-doc h3 {
+  color: var(--arc-ink);
+  font-weight: 500;
+  letter-spacing: -0.015em;
+}
+
+.vp-doc h1 {
+  font-size: 46px;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+}
+
+.vp-doc h2 {
+  font-size: 28px;
+  line-height: 1.2;
+  margin-top: 56px;
+  padding-top: 28px;
+  border-top: 1px solid var(--arc-rule);
+}
+
+.vp-doc h3 {
+  font-size: 21px;
+}
+
+.vp-doc p,
+.vp-doc li {
+  line-height: 1.7;
+}
+
+.vp-doc a {
+  color: var(--arc-ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--arc-orange);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+
+.vp-doc a:hover {
+  color: var(--arc-orange);
+}
+
+.vp-doc :not(pre) > code {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 0.84em;
+  color: var(--arc-ink);
+  background: var(--arc-paper-deep);
+}
+
+.vp-doc a > code {
+  color: inherit;
+}
+
+.vp-doc div[class*="language-"] {
+  border-radius: 14px;
+}
+
+.vp-doc table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.vp-doc tr {
+  background: transparent;
+  border-top: 1px solid var(--arc-rule);
+}
+
+.vp-doc tr:nth-child(2n) {
+  background: transparent;
+}
+
+.vp-doc th,
+.vp-doc td {
+  border: none;
+  padding: 10px 12px 10px 0;
+}
+
+.vp-doc th {
+  background: transparent;
+  color: var(--arc-ink);
+  font-weight: 600;
+  border-bottom: 1px solid var(--arc-ink);
+}
+
+/* Outline */
+
+.VPDocAsideOutline .outline-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--arc-ink);
+}
+
+.VPDocAsideOutline .outline-marker {
+  background-color: var(--arc-orange);
+}
+
+.VPDocAsideOutline .outline-link.active {
+  color: var(--arc-ink);
+  font-weight: 500;
+}
+
+/* Buttons are pills: half circles at both ends. */
+
+.VPButton {
+  border-radius: 999px !important;
+  font-weight: 500 !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--arc-orange);
+  outline-offset: 2px;
+}

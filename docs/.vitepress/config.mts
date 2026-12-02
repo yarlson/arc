@@ -16,7 +16,12 @@ export default defineConfig({
   base,
   cleanUrls: true,
   sitemap: { hostname: siteURL },
-  head: [["script", {}, redirectHashLinks]],
+  markdown: { theme: { light: "min-dark", dark: "min-dark" } },
+  head: [
+    ["link", { rel: "icon", type: "image/svg+xml", href: `${base}brand/arc-icon.svg` }],
+    ["meta", { name: "theme-color", content: "#f6f4ef" }],
+    ["script", {}, redirectHashLinks],
+  ],
   transformHead({ pageData }) {
     const id = pageData.relativePath.replace(/\.md$/, "");
     const head: HeadConfig[] = [["link", { rel: "describedby", href: `${base}llms.txt` }]];
@@ -26,7 +31,10 @@ export default defineConfig({
     return head;
   },
   themeConfig: {
+    logo: { light: "/brand/arc-wordmark.svg", dark: "/brand/arc-wordmark-dark.svg", alt: "arc" },
+    siteTitle: false,
     nav: [
+      { text: "Guides", link: "/getting-started", activeMatch: "^/(?!$)" },
       {
         text: "For agents",
         items: [
