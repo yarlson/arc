@@ -37,7 +37,7 @@ const features = [
 </script>
 
 <template>
-  <div class="arc-home">
+  <main class="arc-home">
     <section class="hero">
       <h1 class="hero-title">Fullstack React<br />with a Go backend</h1>
       <p class="hero-lede">
@@ -51,7 +51,8 @@ const features = [
       <p class="hero-install"><code>go run github.com/yarlson/arc/cmd/arc@v0.2.0 new hello</code></p>
     </section>
 
-    <section class="bridge" aria-labelledby="bridge-caption">
+    <section class="bridge" aria-labelledby="bridge-title">
+      <h2 id="bridge-title" class="visually-hidden">A Go loader and the React page that reads it</h2>
       <div class="bridge-arc" aria-hidden="true"><span class="bridge-label">TasksData</span></div>
       <div class="bridge-panes">
         <figure class="pane">
@@ -64,7 +65,7 @@ const features = [
           <div class="pane-code vp-doc"><slot name="react" /></div>
         </figure>
       </div>
-      <p id="bridge-caption" class="bridge-caption">
+      <p class="bridge-caption">
         The loader's return type becomes the type of <code>useLoaderData("tasks")</code>. The first response
         carries the tasks, and <code>stats</code> streams into the <code>&lt;Suspense&gt;</code> boundary when the
         query finishes.
@@ -109,7 +110,7 @@ const features = [
         <code>npx skills add yarlson/arc</code>.
       </p>
     </section>
-  </div>
+  </main>
 </template>
 
 <style scoped>
@@ -313,7 +314,7 @@ const features = [
   font-family: var(--vp-font-family-mono);
   font-size: 13px;
   font-weight: 400;
-  color: var(--arc-orange);
+  color: var(--arc-orange-text);
 }
 
 .step h3,
