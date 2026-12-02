@@ -6,6 +6,7 @@ on:
     paths:
       - "docs/**"
       - "skills/arc/SKILL.md"
+      - "client/package.json"
       - "Makefile"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
@@ -30,7 +31,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-docs-${{ runner.os }}-${{ hashFiles('docs/web/bun.lock') }}
+          key: bun-docs-${{ runner.os }}-${{ hashFiles('docs/bun.lock') }}
           restore-keys: bun-docs-${{ runner.os }}-
 
       - name: Setup Pages
@@ -42,7 +43,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/web/dist
+          path: docs/.vitepress/dist
 
   deploy:
     environment:

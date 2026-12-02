@@ -64,7 +64,7 @@ jobs:
           match '(^[^/]+\.go$|^go\.mod$|^examples/.*\.go$|^cmd/)' && echo "go=true" >> "$GITHUB_OUTPUT" || echo "go=false" >> "$GITHUB_OUTPUT"
           match '^client/' && echo "client=true" >> "$GITHUB_OUTPUT" || echo "client=false" >> "$GITHUB_OUTPUT"
           match '(^examples/|^[^/]+\.go$|^go\.mod$)' && echo "examples=true" >> "$GITHUB_OUTPUT" || echo "examples=false" >> "$GITHUB_OUTPUT"
-          match '(^docs/|^skills/arc/SKILL\.md$)' && echo "docs=true" >> "$GITHUB_OUTPUT" || echo "docs=false" >> "$GITHUB_OUTPUT"
+          match '(^docs/|^skills/arc/SKILL\.md$|^client/package\.json$)' && echo "docs=true" >> "$GITHUB_OUTPUT" || echo "docs=false" >> "$GITHUB_OUTPUT"
 
   go:
     needs: changes
@@ -123,7 +123,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-docs-${{ runner.os }}-${{ hashFiles('docs/web/bun.lock') }}
+          key: bun-docs-${{ runner.os }}-${{ hashFiles('docs/bun.lock') }}
           restore-keys: bun-docs-${{ runner.os }}-
       - name: Build web docs and llms.txt
         run: make build-docs
