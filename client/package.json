@@ -1,7 +1,7 @@
 {
   "name": "@yarlson/arc",
   "version": "0.2.0",
-  "description": "React 19 client runtime and Vite plugin for github.com/yarlson/arc",
+  "description": "React 19 client runtime and Vite plugin for arc — fullstack React with a Go backend",
   "license": "MIT",
   "repository": {
     "type": "git",

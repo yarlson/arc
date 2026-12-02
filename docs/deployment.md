@@ -1,6 +1,6 @@
 # Deployment
 
-`arc` compiles into a single static Go binary with zero runtime dependencies.
+`arc` compiles your Go backend and Vite frontend into a single binary. Production needs no Node.js or Bun runtime.
 
 ## Embedding Production Assets
 

@@ -71,7 +71,7 @@ function DocsApp() {
       <aside className="sidebar">
         <div className="brand">
           <span className="brand-title">arc</span>
-          <span className="brand-badge">Go 1.27 · React 19</span>
+          <span className="brand-badge">Go + React</span>
         </div>
         <input
           className="search-input"

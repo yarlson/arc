@@ -40,10 +40,10 @@ if (fs.existsSync(skillSrc)) {
 // 3. Generate llms.txt (llmstxt.org format).
 const llmsTxt = `# arc
 
-> Go-first fullstack framework for React 19 frontends and pure-Go (CGO_ENABLED=0, zero external Go dependencies) backends. Compiles to one static Go binary with zero Node.js, Bun, or embedded JS engine in production.
+> Fullstack React framework with a Go backend: nested route loaders, streaming deferred data, typed actions, end-to-end TypeScript types, and single-binary deployment with no Node.js or Bun in production.
 
-- Go module: \`github.com/yarlson/arc\` (\`go get github.com/yarlson/arc@v0.1.0\`)
-- npm package: \`@yarlson/arc\` (\`npm install @yarlson/arc@^0.1.0\`, includes \`@yarlson/arc/vite\`)
+- Go module: \`github.com/yarlson/arc\` (\`go get github.com/yarlson/arc@v0.2.0\`)
+- npm package: \`@yarlson/arc\` (\`npm install @yarlson/arc@^0.2.0\`, includes \`@yarlson/arc/vite\`)
 - Repository: https://github.com/yarlson/arc
 - Complete single-file docs for LLMs: ${BASE_URL}/llms-full.txt
 - Agent Skill (SKILL.md): ${BASE_URL}/SKILL.md
@@ -54,7 +54,7 @@ ${PAGES.map((p) => `- [${p.title}](${BASE_URL}/docs/${p.file}): ${p.summary}`).j
 
 ## Key Constraints
 
-- Go backend uses Go 1.27 stdlib only (\`CGO_ENABLED=0\`, zero external Go dependencies).
+- Go backend is stdlib-first (\`CGO_ENABLED=0\`, Go 1.27+) and compiles to one static binary with embedded Vite assets.
 - No JS runs on the backend: Go renders dynamic \`<head>\` SEO/OpenGraph metadata and embeds \`window.__ARC_INIT__\` inline; React 19 mounts \`#root\` via \`createRoot\` with zero fetch waterfall and zero hydration mismatches.
 - Slow fields use \`arc.Defer[T]\` + \`arc.Async(ctx, fn)\` and stream into React 19 \`use()\` inside \`<Suspense>\`.
 - Mutations use \`arc.Action\` at \`POST /_arc/action/{name}\` protected by \`http.CrossOriginProtection\`, with \`arc.ActionError\` for user-facing 422 errors.
