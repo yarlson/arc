@@ -1,6 +1,14 @@
-import { defineConfig } from "vitepress";
+import { defineConfig, type HeadConfig } from "vitepress";
 import { writeAgentFiles } from "./agent-files.ts";
 import { base, pages, siteURL } from "./pages.ts";
+
+// The previous docs site addressed each guide as /arc/#<id>; send those links to the guide's own page.
+const redirectHashLinks = `(function () {
+  var id = location.hash.slice(1), path = location.pathname;
+  if (${JSON.stringify(pages.map((page) => page.id))}.indexOf(id) >= 0 && (path === "${base}" || path === "${base}index.html")) {
+    location.replace("${base}" + id);
+  }
+})();`;
 
 export default defineConfig({
   title: "arc",
@@ -8,6 +16,15 @@ export default defineConfig({
   base,
   cleanUrls: true,
   sitemap: { hostname: siteURL },
+  head: [["script", {}, redirectHashLinks]],
+  transformHead({ pageData }) {
+    const id = pageData.relativePath.replace(/\.md$/, "");
+    const head: HeadConfig[] = [["link", { rel: "describedby", href: `${base}llms.txt` }]];
+    if (pages.some((page) => page.id === id)) {
+      head.push(["link", { rel: "alternate", type: "text/markdown", href: `${base}${id}.md` }]);
+    }
+    return head;
+  },
   themeConfig: {
     nav: [
       {
