@@ -3,12 +3,12 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "jsx": "react-jsx",
+    "allowImportingTsExtensions": true,
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["vite/client"],
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    "types": ["bun"],
+    "lib": ["ES2022", "DOM"]
   },
-  "include": ["src"]
+  "include": [".vitepress/*.ts", ".vitepress/*.mts"]
 }
