@@ -1,6 +1,8 @@
 # Getting Started
 
-`arc` pairs a stdlib-first, pure-Go (`CGO_ENABLED=0`) backend with a React 19 frontend. Vite compiles the frontend at build time, and Go embeds the resulting assets into one static binary.
+`arc` is a fullstack framework for building React apps with a Go backend—no REST boilerplate, no fetch waterfalls, and no Node.js in production.
+
+Write nested route loaders, streaming queries, and typed actions in Go. `arc` keeps your TypeScript types in sync and renders SEO `<head>` tags on the server. In development, one port serves live Go rebuilds and Vite HMR. For production, the whole app compiles into a single binary.
 
 ## Prerequisites
 
@@ -80,7 +82,7 @@ go get -tool github.com/yarlson/arc/cmd/arc
 # Development: Go and Vite on http://localhost:8080, Go rebuilds on save
 go tool arc dev
 
-# Production single binary (zero CGO, zero Node/Bun)
+# Build a single production binary (no Node.js or Bun needed at runtime)
 go tool arc build -o app
 ./app
 ```

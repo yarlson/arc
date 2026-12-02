@@ -12,7 +12,7 @@ const redirectHashLinks = `(function () {
 
 export default defineConfig({
   title: "arc",
-  description: "Go-first fullstack framework for React 19 frontends and pure-Go backends.",
+  description: "Build fullstack React apps with a Go backend: nested loaders, streaming data, typed actions, end-to-end TypeScript types, and single-binary deployment.",
   base,
   cleanUrls: true,
   sitemap: { hostname: siteURL },

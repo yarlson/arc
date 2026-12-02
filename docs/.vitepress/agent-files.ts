@@ -22,7 +22,7 @@ export function writeAgentFiles(srcDir: string, outDir: string) {
 
   const llmsTxt = `# arc
 
-> Go-first fullstack framework for React 19 frontends and pure-Go backends. An app compiles into one static CGO_ENABLED=0 Go binary; production needs no Node.js, Bun, or embedded JavaScript engine.
+> Fullstack React framework with a Go backend: nested route loaders, streaming deferred data, typed actions, end-to-end TypeScript types, and single-binary deployment with no Node.js or Bun in production.
 
 Base URL: ${siteURL}
 

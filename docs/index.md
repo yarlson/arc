@@ -2,8 +2,8 @@
 layout: home
 hero:
   name: arc
-  text: Go-first fullstack framework for React 19
-  tagline: Nested route loaders, streaming deferred data, typed actions, and end-to-end TypeScript types. Your app compiles into one static CGO_ENABLED=0 Go binary.
+  text: Fullstack React with a Go backend
+  tagline: No REST boilerplate, no fetch waterfalls, and no Node.js in production. Write loaders and actions in Go, get generated TypeScript types, and ship one binary.
   actions:
     - theme: brand
       text: Get started

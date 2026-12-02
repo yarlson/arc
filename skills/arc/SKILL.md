@@ -1,11 +1,11 @@
 ---
 name: arc
-description: Build fullstack Go (CGO_ENABLED=0) + React 19 apps with github.com/yarlson/arc and @yarlson/arc. Use when creating or modifying arc routes, nested layouts, Defer[T] streaming loaders, typed CSRF-protected actions, reflect TypeScript typegen, Vite embedded asset builds, or the arc dev server and dev tools.
+description: Build fullstack Go + React 19 apps with github.com/yarlson/arc and @yarlson/arc. Use when creating or modifying arc routes, nested layouts, Defer[T] streaming loaders, typed CSRF-protected actions, automatic TypeScript typegen, Vite embedded asset builds, or the arc dev server and dev tools.
 ---
 
 # arc
 
-`arc` pairs a stdlib-first Go 1.27 (`CGO_ENABLED=0`) backend with a React 19 frontend compiled by Vite and embedded via `//go:embed`.
+`arc` is a fullstack framework for building React 19 apps with a Go backend: nested route loaders, streaming `Defer[T]` queries, typed actions, end-to-end TypeScript types, and single-binary deployment (`//go:embed`, `CGO_ENABLED=0`).
 
 ## Install
 

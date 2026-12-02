@@ -1,6 +1,6 @@
 # @yarlson/arc
 
-React 19 client runtime and Vite plugin for [`github.com/yarlson/arc`](https://github.com/yarlson/arc).
+React 19 client runtime and Vite plugin for [`github.com/yarlson/arc`](https://github.com/yarlson/arc) — fullstack React apps with a Go backend, end-to-end TypeScript types, and single-binary deployment.
 
 ## Install
 

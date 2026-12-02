@@ -1,17 +1,19 @@
 # arc
 
-`arc` is a Go-first fullstack framework for React 19 frontends and pure-Go backends.
+**Build fullstack React apps with a Go backend—no REST boilerplate, no fetch waterfalls, and no Node.js in production.**
 
-It brings the Remix and TanStack Start model to Go: nested route loaders, streaming deferred data, typed actions, and end-to-end TypeScript types. Your app compiles into one static `CGO_ENABLED=0` Go binary. Production needs no Node.js, Bun, V8, or embedded JavaScript engine.
+`arc` brings the Remix and TanStack Start model to Go: nested route loaders, streaming deferred data into React `<Suspense>`, typed actions with automatic revalidation, and end-to-end TypeScript types generated from your Go structs.
 
-## Features
+Develop with live Go rebuilds and Vite HMR on a single port, then compile the entire app—frontend assets included—into one self-contained binary.
 
-- **Stdlib-first Go 1.27 backend:** Built on the Go standard library (`net/http.ServeMux`, `http.CrossOriginProtection`, `http.ResponseController`, and `reflect`) with `CGO_ENABLED=0`. External Go dependencies are added only where they remove real complexity.
-- **No initial fetch waterfall:** On `GET`, Go runs matched route loaders in parallel and renders dynamic `<head>` SEO and OpenGraph tags. It embeds `window.__ARC_INIT__` in the HTML and streams `<script>__ARC_PUSH__(...)</script>` chunks as `arc.Defer[T]` goroutines finish.
-- **Nested layouts and soft navigation:** React 19 renders the entire UI through `<ArcProvider>`, `<Outlet>`, `<Link>`, and `<Form>`. Route transitions send `X-Arc-Loaded` so Go skips unchanged root loaders while React keeps mounted layout state intact.
-- **Typed actions with CSRF protection:** `POST /_arc/action/{name}` runs behind `http.CrossOriginProtection` and `http.MaxBytesReader`. `arc.ActionError` returns HTTP 422 for user-facing errors, while unexpected errors return HTTP 500. Successful actions revalidate active loaders in the same NDJSON response, or return `303 See Other` when JavaScript is disabled.
-- **Zero-AST TypeScript codegen and Vite plugin:** `app.WriteTypesFile` uses `reflect.TypeFor` (<1 ms) to generate `ArcRoutes` and `ArcActions`, mapping `arc.Defer[T]` to `Promise<T>`. `@yarlson/arc/vite` regenerates types automatically when `.go` files change during `vite dev`.
-- **One-command dev server:** `arc new` scaffolds a project. `arc dev` serves Go and Vite on one port, rebuilds Go on save, holds requests while the server restarts, and reloads loader data without losing React state. In dev mode, an error overlay shows Go build errors and loader panics with stack traces, and a dev tools panel shows routes, loader timings, `Defer[T]` arrival, actions, and `<head>` tags.
+## Why arc?
+
+- **End-to-end type safety, zero API glue:** Write route loaders and actions as Go functions. When you save a `.go` file, `arc` regenerates TypeScript types for loader data, route params, `<Link>` paths, deferred `Promise<T>` values, and actions.
+- **Data in the first response, no fetch waterfalls:** On page load, Go runs the matched route loaders in parallel, renders SEO and OpenGraph `<head>` tags, and embeds the initial data in the HTML. Slow queries (`arc.Defer[T]`) stream into React `<Suspense>` boundaries as they finish.
+- **Nested layouts with partial reloads:** Build persistent layouts with `<Outlet>`, `<Link>`, and `<Form>`. On navigation, Go skips the loaders of layouts that did not change, and React keeps their mounted state.
+- **Typed actions, secure by default:** Handle form submissions and mutations in Go. Every action gets CSRF protection, a body size limit, `422` validation errors through `arc.ActionError`, and route revalidation in the same round trip. Without JavaScript, forms fall back to a standard `303` redirect.
+- **One dev server, one port:** `arc new` scaffolds a working app. `arc dev` serves Go and Vite on one port and rebuilds Go on save. It holds requests while the server restarts and keeps React state. A browser error overlay shows build errors and panics, and a dev tools panel shows routes, loader timings, actions, and `<head>` tags.
+- **Deploy one binary:** The Go executable embeds your Vite bundle. You run no Node.js or Bun server, and the frontend and backend always ship together, so their versions cannot drift apart.
 
 ## Request Lifecycle
 
@@ -158,6 +160,6 @@ make dev-docs        # Start the web documentation site locally
 
 ## Tradeoff
 
-Go runs no JavaScript on the server. Go renders `<head>` metadata on the server, and React mounts `<div id="root">` on the client with `createRoot`.
+Go runs no JavaScript on the server. Go renders `<head>` metadata (title, description, OpenGraph) and embeds the initial loader data in the HTML. React mounts `<div id="root">` on the client with `createRoot`.
 
-You give up pre-rendered React body HTML before JavaScript loads. In return, you deploy one static `CGO_ENABLED=0` Go binary, run no Node.js or Bun server in production, and avoid React hydration mismatches.
+You give up pre-rendered React body HTML before JavaScript loads. In return, you ship one self-contained binary, run no Node.js or Bun server in production, and have no React hydration mismatches to debug.
