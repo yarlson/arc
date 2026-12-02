@@ -10,5 +10,5 @@
     "types": ["bun"],
     "lib": ["ES2022", "DOM"]
   },
-  "include": [".vitepress/*.ts", ".vitepress/*.mts", "scripts"]
+  "include": [".vitepress/*.ts", ".vitepress/*.mts", ".vitepress/theme/*.ts", "scripts"]
 }
