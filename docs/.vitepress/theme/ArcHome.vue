@@ -131,7 +131,7 @@ const features = [
   font-size: clamp(44px, 7.4vw, 92px);
   line-height: 0.98;
   font-weight: 500;
-  letter-spacing: -0.045em;
+  letter-spacing: -0.025em;
   color: var(--arc-ink);
 }
 
@@ -257,7 +257,7 @@ const features = [
 }
 
 .pane-code :deep(code) {
-  font-size: 13.5px;
+  font-size: 12.5px;
 }
 
 .bridge-caption {
@@ -282,7 +282,7 @@ const features = [
   font-size: 34px;
   line-height: 1.1;
   font-weight: 500;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.015em;
   color: var(--arc-ink);
 }
 
@@ -321,7 +321,7 @@ const features = [
   margin: 0;
   font-size: 20px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
   color: var(--arc-ink);
 }
 
@@ -372,7 +372,7 @@ const features = [
   font-size: 40px;
   line-height: 1.05;
   font-weight: 500;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.02em;
   color: #fff;
 }
 

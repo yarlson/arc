@@ -1,4 +1,4 @@
-/* arc identity: black ink on light paper, international orange as the one accent, Jost and IBM Plex Mono. */
+/* arc identity: black ink on light paper, international orange as the one accent, Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono. */
 
 :root {
   --arc-ink: #000000;
@@ -11,8 +11,8 @@
   --arc-code-bg: #0d0d0c;
   --arc-code-text: #ece9e1;
 
-  --vp-font-family-base: "Jost Variable", "Jost", ui-sans-serif, system-ui, sans-serif;
-  --vp-font-family-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  --vp-font-family-base: "Atkinson Hyperlegible Next Variable", ui-sans-serif, system-ui, sans-serif;
+  --vp-font-family-mono: "Atkinson Hyperlegible Mono Variable", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
   --vp-c-bg: var(--arc-paper);
   --vp-c-bg-alt: var(--arc-paper);
@@ -148,13 +148,13 @@ body {
 .vp-doc h3 {
   color: var(--arc-ink);
   font-weight: 500;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.01em;
 }
 
 .vp-doc h1 {
   font-size: 46px;
   line-height: 1.08;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.02em;
 }
 
 .vp-doc h2 {
