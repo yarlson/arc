@@ -6,6 +6,7 @@ on:
     paths:
       - "docs/**"
       - "skills/arc/SKILL.md"
+      - "client/package.json"
       - "Makefile"
       - ".github/workflows/docs.yml"
   workflow_dispatch:

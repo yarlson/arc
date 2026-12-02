@@ -64,7 +64,7 @@ jobs:
           match '(^[^/]+\.go$|^go\.mod$|^examples/.*\.go$|^cmd/)' && echo "go=true" >> "$GITHUB_OUTPUT" || echo "go=false" >> "$GITHUB_OUTPUT"
           match '^client/' && echo "client=true" >> "$GITHUB_OUTPUT" || echo "client=false" >> "$GITHUB_OUTPUT"
           match '(^examples/|^[^/]+\.go$|^go\.mod$)' && echo "examples=true" >> "$GITHUB_OUTPUT" || echo "examples=false" >> "$GITHUB_OUTPUT"
-          match '(^docs/|^skills/arc/SKILL\.md$)' && echo "docs=true" >> "$GITHUB_OUTPUT" || echo "docs=false" >> "$GITHUB_OUTPUT"
+          match '(^docs/|^skills/arc/SKILL\.md$|^client/package\.json$)' && echo "docs=true" >> "$GITHUB_OUTPUT" || echo "docs=false" >> "$GITHUB_OUTPUT"
 
   go:
     needs: changes

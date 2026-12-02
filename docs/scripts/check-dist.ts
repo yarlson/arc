@@ -1,5 +1,5 @@
-// check-dist verifies the built site: every guide has its page, Markdown copies, and agent <link> tags,
-// and every link in llms.txt resolves to a built file.
+// check-dist verifies the built site: pages.ts lists every guide in docs/, every guide has its page,
+// Markdown copies, and agent <link> tags, and every link in llms.txt resolves to a built file.
 import fs from "node:fs";
 import path from "node:path";
 import { base, pages, siteURL } from "../.vitepress/pages.ts";
@@ -15,6 +15,13 @@ function linkTags(html: string): Record<string, string>[] {
 
 function requireFile(file: string, reason: string) {
   if (!fs.existsSync(path.join(dist, file))) problems.push(`${file} is missing (${reason})`);
+}
+
+const docsDir = path.join(import.meta.dir, "..");
+const guideFiles = fs.readdirSync(docsDir).filter((file) => file.endsWith(".md") && file !== "index.md");
+const listed = new Set(pages.map(({ id }) => `${id}.md`));
+for (const file of guideFiles) {
+  if (!listed.has(file)) problems.push(`docs/${file} is not listed in .vitepress/pages.ts`);
 }
 
 for (const { id } of pages) {
