@@ -8,6 +8,8 @@
   --arc-paper-deep: #ece9e1;
   --arc-rule: #d9d5cb;
   --arc-orange: #ff4f00;
+  /* #ff4f00 is 3.0:1 on paper, below the 4.5:1 WCAG AA needs for text. Orange text and focus outlines use this. */
+  --arc-orange-text: #c43d00;
   --arc-code-bg: #0d0d0c;
   --arc-code-text: #ece9e1;
 
@@ -66,6 +68,7 @@
   --arc-paper-deep: #1a1a18;
   --arc-rule: #2b2a27;
   --arc-orange: #ff6a26;
+  --arc-orange-text: #ff6a26;
   --arc-code-bg: #171715;
 
   --vp-c-brand-soft: rgba(255, 106, 38, 0.16);
@@ -137,7 +140,7 @@ body {
 }
 
 .VPSidebarItem.level-1.is-active > .item::before {
-  color: var(--arc-orange);
+  color: var(--arc-orange-text);
   font-weight: 500;
 }
 
@@ -184,7 +187,7 @@ body {
 }
 
 .vp-doc a:hover {
-  color: var(--arc-orange);
+  color: var(--arc-orange-text);
 }
 
 .vp-doc :not(pre) > code {
@@ -240,7 +243,7 @@ body {
 }
 
 .VPDocAsideOutline .outline-marker {
-  background-color: var(--arc-orange);
+  background-color: var(--arc-orange-text);
 }
 
 .VPDocAsideOutline .outline-link.active {
@@ -256,6 +259,6 @@ body {
 }
 
 :focus-visible {
-  outline: 2px solid var(--arc-orange);
+  outline: 2px solid var(--arc-orange-text);
   outline-offset: 2px;
 }

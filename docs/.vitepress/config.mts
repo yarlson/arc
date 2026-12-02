@@ -1,3 +1,4 @@
+import minDark from "@shikijs/themes/min-dark";
 import { defineConfig, type HeadConfig } from "vitepress";
 import { writeAgentFiles } from "./agent-files.ts";
 import { base, pages, siteURL } from "./pages.ts";
@@ -10,13 +11,16 @@ const redirectHashLinks = `(function () {
   }
 })();`;
 
+// min-dark draws comments in #6b737c, which is 4.0:1 on the code block background; WCAG AA needs 4.5:1.
+const codeTheme = { ...minDark, colorReplacements: { "#6b737c": "#8b949e" } };
+
 export default defineConfig({
   title: "arc",
   description: "Build fullstack React apps with a Go backend: nested loaders, streaming data, typed actions, end-to-end TypeScript types, and single-binary deployment.",
   base,
   cleanUrls: true,
   sitemap: { hostname: siteURL },
-  markdown: { theme: { light: "min-dark", dark: "min-dark" } },
+  markdown: { theme: { light: codeTheme, dark: codeTheme } },
   head: [
     ["link", { rel: "icon", type: "image/svg+xml", href: `${base}brand/arc-icon.svg` }],
     ["meta", { name: "theme-color", content: "#f6f4ef" }],
@@ -50,7 +54,7 @@ export default defineConfig({
       pattern: "https://github.com/yarlson/arc/edit/main/docs/:path",
       text: "Edit this page on GitHub",
     },
-    socialLinks: [{ icon: "github", link: "https://github.com/yarlson/arc" }],
+    socialLinks: [{ icon: "github", link: "https://github.com/yarlson/arc", ariaLabel: "GitHub" }],
   },
   buildEnd(site) {
     writeAgentFiles(site.srcDir, site.outDir);
