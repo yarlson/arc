@@ -43,14 +43,15 @@ func Redirect(target string, code int) error {
 
 // Route represents a registered layout or page segment in the route tree.
 type Route struct {
-	ID       string
-	Pattern  string
-	IsLayout bool
-	parent   *Route
-	loader   func(ctx context.Context, r *http.Request) (any, error)
-	meta     func(data any) Head
-	dataType reflect.Type
-	source   string
+	ID         string
+	Pattern    string
+	IsLayout   bool
+	parent     *Route
+	loader     func(ctx context.Context, r *http.Request) (any, error)
+	meta       func(data any) Head
+	middleware []func(http.Handler) http.Handler
+	dataType   reflect.Type
+	source     string
 }
 
 func (r *Route) chain() []*Route {
@@ -62,18 +63,47 @@ func (r *Route) chain() []*Route {
 	return out
 }
 
+func (r *Route) chainMiddleware() []func(http.Handler) http.Handler {
+	var out []func(http.Handler) http.Handler
+	for _, node := range r.chain() {
+		out = append(out, node.middleware...)
+	}
+	return out
+}
+
+func wrapMiddleware(h http.Handler, mw []func(http.Handler) http.Handler) http.Handler {
+	for i := len(mw) - 1; i >= 0; i-- {
+		h = mw[i](h)
+	}
+	return h
+}
+
 // RouteOption configures a Layout or Page registration.
 type RouteOption func(*routeConfig)
 
 type routeConfig struct {
-	parent *Route
-	meta   func(data any) Head
+	parent     *Route
+	meta       func(data any) Head
+	middleware []func(http.Handler) http.Handler
 }
 
 // Parent attaches a route beneath a parent layout route.
 func Parent(parent *Route) RouteOption {
 	return func(c *routeConfig) {
 		c.parent = parent
+	}
+}
+
+// Use attaches standard net/http middleware to a Layout or Page.
+// Middleware on a Layout runs sequentially from root to leaf before any
+// loaders in the route chain start.
+func Use(mw ...func(http.Handler) http.Handler) RouteOption {
+	return func(c *routeConfig) {
+		for _, fn := range mw {
+			if fn != nil {
+				c.middleware = append(c.middleware, fn)
+			}
+		}
 	}
 }
 
@@ -98,13 +128,20 @@ func Layout[T any](app *App, pattern, id string, loader func(context.Context, *h
 // Page registers a leaf page route on the application's ServeMux.
 func Page[T any](app *App, pattern, id string, loader func(context.Context, *http.Request) (T, error), opts ...RouteOption) *Route {
 	rt := registerRoute(app, pattern, id, false, loader, opts...)
-	app.mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
-		app.servePage(w, r, rt)
-	})
-	app.pageMux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
-		// Used internally by action revalidation to match X-Arc-Route with PathValue extraction.
-		app.serveRevalidatedPage(w, r, rt)
-	})
+	app.mux.Handle("GET "+pattern, app.pageHandler(rt, http.StatusOK))
+	app.pageMux.Handle("GET "+pattern, app.revalHandler(rt))
+	return rt
+}
+
+// NotFoundPage registers a fallback page rendered with HTTP 404 when no
+// registered route matches a GET or HEAD request. Register the home page with
+// "/{$}" so unmatched paths reach the not-found page.
+func NotFoundPage[T any](app *App, id string, loader func(context.Context, *http.Request) (T, error), opts ...RouteOption) *Route {
+	if app.notFoundRoute != nil {
+		panic("arc: duplicate not found page")
+	}
+	rt := registerRoute(app, "", id, false, loader, opts...)
+	app.notFoundRoute = rt
 	return rt
 }
 
@@ -129,14 +166,15 @@ func registerRoute[T any](app *App, pattern, id string, isLayout bool, loader fu
 	}
 
 	rt := &Route{
-		ID:       id,
-		Pattern:  pattern,
-		IsLayout: isLayout,
-		parent:   cfg.parent,
-		loader:   wrappedLoader,
-		meta:     cfg.meta,
-		dataType: reflect.TypeFor[T](),
-		source:   callerSource(3),
+		ID:         id,
+		Pattern:    pattern,
+		IsLayout:   isLayout,
+		parent:     cfg.parent,
+		loader:     wrappedLoader,
+		meta:       cfg.meta,
+		middleware: cfg.middleware,
+		dataType:   reflect.TypeFor[T](),
+		source:     callerSource(3),
 	}
 	app.routes = append(app.routes, rt)
 	app.routesByID[id] = rt
@@ -155,7 +193,8 @@ type chainResult struct {
 	params   map[string]string
 	timingMS map[string]float64
 	// heads holds the metadata of each executed route that has arc.Meta.
-	heads map[string]Head
+	heads    map[string]Head
+	response *responseBag
 }
 
 // loaderError names the route whose loader failed, for logs and dev diagnostics.
@@ -179,6 +218,7 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 	results := make([]matchPayload, len(chain))
 	errs := make([]error, len(chain))
 	durations := make([]time.Duration, len(chain))
+	bags := make([]*responseBag, len(chain))
 	chainIDs := make([]string, len(chain))
 	for i, node := range chain {
 		chainIDs[i] = node.ID
@@ -189,8 +229,10 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 		if node.IsLayout && skipIDs[node.ID] {
 			continue
 		}
+		bag := newResponseBag()
+		bags[i] = bag
 		wg.Add(1)
-		go func(idx int, nd *Route) {
+		go func(idx int, nd *Route, b *responseBag) {
 			defer wg.Done()
 			start := time.Now()
 			defer func() {
@@ -199,15 +241,45 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 					errs[idx] = &loaderError{route: nd, err: &panicError{value: rec, stack: debug.Stack()}}
 				}
 			}()
-			data, err := nd.loader(context.WithValue(ctx, routeKey{}, nd.ID), r)
+			nodeCtx := withResponseBag(context.WithValue(ctx, routeKey{}, nd.ID), b)
+			data, err := nd.loader(nodeCtx, r)
 			if err != nil {
 				errs[idx] = err
 				return
 			}
 			results[idx] = matchPayload{ID: nd.ID, Data: data}
-		}(i, node)
+		}(i, node, bag)
 	}
 	wg.Wait()
+
+	buildPartial := func(limit int, includeLimitBag bool) chainResult {
+		res := chainResult{
+			matches:  make([]matchPayload, 0, limit),
+			chainIDs: chainIDs,
+			params:   pathParams(r, leaf.Pattern),
+			timingMS: make(map[string]float64, limit),
+			heads:    make(map[string]Head),
+		}
+		bagLimit := limit
+		if includeLimitBag && limit < len(bags) {
+			bagLimit = limit + 1
+		}
+		res.response = mergeResponseBags(bags[:bagLimit])
+		for i := 0; i < limit; i++ {
+			node := chain[i]
+			if node.IsLayout && skipIDs[node.ID] {
+				continue
+			}
+			res.matches = append(res.matches, results[i])
+			res.timingMS[node.ID] = float64(durations[i].Microseconds()) / 1000
+			if node.meta != nil {
+				h := node.meta(results[i].Data)
+				res.heads[node.ID] = h
+				res.head = mergeHead(res.head, h)
+			}
+		}
+		return res
+	}
 
 	for i, err := range errs {
 		if err == nil {
@@ -215,35 +287,22 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 		}
 		var redir *RedirectError
 		if errors.As(err, &redir) {
-			return chainResult{}, redir
+			return chainResult{response: mergeResponseBags(bags[:i+1])}, redir
+		}
+		var statusErr *StatusError
+		isStatusErr := errors.As(err, &statusErr)
+		partial := buildPartial(i, isStatusErr)
+		if !isStatusErr {
+			partial.response = nil
 		}
 		var le *loaderError
 		if !errors.As(err, &le) {
 			err = &loaderError{route: chain[i], err: err}
 		}
-		return chainResult{}, err
+		return partial, err
 	}
 
-	res := chainResult{
-		matches:  make([]matchPayload, 0, len(chain)),
-		chainIDs: chainIDs,
-		params:   pathParams(r, leaf.Pattern),
-		timingMS: make(map[string]float64, len(chain)),
-		heads:    make(map[string]Head),
-	}
-	for i, node := range chain {
-		if node.IsLayout && skipIDs[node.ID] {
-			continue
-		}
-		res.matches = append(res.matches, results[i])
-		res.timingMS[node.ID] = float64(durations[i].Microseconds()) / 1000
-		if node.meta != nil {
-			h := node.meta(results[i].Data)
-			res.heads[node.ID] = h
-			res.head = mergeHead(res.head, h)
-		}
-	}
-	return res, nil
+	return buildPartial(len(chain), false), nil
 }
 
 // pathWildcard returns the name of a ServeMux wildcard segment such as

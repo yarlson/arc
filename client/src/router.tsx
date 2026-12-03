@@ -41,6 +41,7 @@ export interface InitPayload {
   /** Metadata of each route in this payload that has arc.Meta. */
   heads?: Record<string, ArcHead>;
   title?: string;
+  error?: ArcError;
   dev?: DevInfo;
 }
 
@@ -53,8 +54,8 @@ export interface SourceSnippet {
 }
 
 /**
- * A failed navigation, revalidation, or render. `route`, `source`, and `stack`
- * are present only when the Go server runs in dev mode.
+ * A failed navigation, revalidation, or render. `source`, `location`, `stack`,
+ * and `snippet` are present only when the Go server runs in dev mode.
  */
 export interface ArcError {
   status?: number;
@@ -68,10 +69,65 @@ export interface ArcError {
   snippet?: SourceSnippet;
 }
 
-export type RouteMap = Record<string, React.ComponentType>;
+/** Props passed to route error boundaries and `<ArcProvider errorFallback={...} />`. */
+export interface RouteErrorProps {
+  error: ArcError;
+  reset: () => void;
+}
+
+/** Route configuration with a component and optional route-level error boundary. */
+export interface RouteConfig {
+  component: React.ComponentType;
+  error?: React.ComponentType<RouteErrorProps>;
+}
+
+export type RouteEntry = React.ComponentType | RouteConfig;
+export type RouteMap = Record<string, RouteEntry>;
 
 export function defineRoutes<T extends RouteMap>(routes: T): T {
   return routes;
+}
+
+function resolveRouteEntry(entry: RouteEntry | undefined): {
+  Component: React.ComponentType | null;
+  ErrorComponent: React.ComponentType<RouteErrorProps> | null;
+} {
+  if (!entry) return { Component: null, ErrorComponent: null };
+  if (typeof entry === "object" && "component" in entry) {
+    return { Component: entry.component, ErrorComponent: entry.error ?? null };
+  }
+  return { Component: entry as React.ComponentType, ErrorComponent: null };
+}
+
+function resolveErrorOwner(chain: string[], routes: RouteMap, error: ArcError | null): string | null {
+  if (!error?.route) return null;
+  const idx = chain.indexOf(error.route);
+  if (idx === -1) return null;
+  for (let i = idx; i >= 0; i--) {
+    if (resolveRouteEntry(routes[chain[i]]).ErrorComponent) {
+      return chain[i];
+    }
+  }
+  return chain[idx];
+}
+
+function hasAncestorErrorComponent(chain: string[], depth: number, routes: RouteMap): boolean {
+  for (let i = depth - 1; i >= 0; i--) {
+    if (resolveRouteEntry(routes[chain[i]]).ErrorComponent) return true;
+  }
+  return false;
+}
+
+function DefaultErrorFallback({ error, reset }: RouteErrorProps) {
+  return (
+    <div role="alert" data-arc-error-boundary="">
+      <h1>{error.status ? `${error.status} Error` : "Something went wrong"}</h1>
+      <p>{error.message}</p>
+      <button type="button" onClick={reset}>
+        Try again
+      </button>
+    </div>
+  );
 }
 
 interface RouterState {
@@ -98,6 +154,7 @@ interface NavigateOptions {
 
 interface RouterContextValue {
   routes: RouteMap;
+  errorFallback?: React.ComponentType<RouteErrorProps>;
   state: RouterState;
   depth: number;
   navigate: (to: string, opts?: NavigateOptions) => Promise<void>;
@@ -262,7 +319,7 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
     dataByID,
     params: init.params ?? {},
     navigating: false,
-    error: null,
+    error: init.error ?? null,
     buildError: null,
     dev: init.dev,
     headByID: init.heads ?? {},
@@ -302,21 +359,104 @@ async function responseError(res: Response): Promise<ArcError> {
 
 function frameError(frame: Record<string, unknown>, status?: number): ArcError {
   const detail = (frame.error ?? {}) as Partial<ArcError>;
-  return { ...detail, status, message: detail.message ?? "request failed" };
+  return { ...detail, status: detail.status ?? status, message: detail.message ?? "request failed" };
 }
 
+const ARC_CONFIG_ERROR = Symbol("arc.configError");
+type ConfigError = Error & { [ARC_CONFIG_ERROR]?: true };
+
 function missingRouteError(id: string): Error {
-  return new Error(
+  const err: ConfigError = new Error(
     `arc: route "${id}" has no component. Add it to defineRoutes({ ... }) in your client entry.`
   );
+  err[ARC_CONFIG_ERROR] = true;
+  return err;
+}
+
+interface RouteErrorBoundaryProps {
+  resetKey: string;
+  routeError: ArcError | null;
+  Fallback: React.ComponentType<RouteErrorProps>;
+  onReset: () => void;
+  onRenderError?: (error: ArcError) => void;
+  children: React.ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  renderError: ArcError | null;
+  rethrow: Error | null;
+  resetKey: string;
+}
+
+/** Catches render errors and rejected Defer promises at each route level. */
+class RouteErrorBoundary extends React.Component<
+  RouteErrorBoundaryProps,
+  RouteErrorBoundaryState
+> {
+  state: RouteErrorBoundaryState = {
+    renderError: null,
+    rethrow: null,
+    resetKey: this.props.resetKey,
+  };
+
+  static getDerivedStateFromError(err: Error): Partial<RouteErrorBoundaryState> {
+    if ((err as ConfigError)[ARC_CONFIG_ERROR]) {
+      return { rethrow: err, renderError: null };
+    }
+    const deferErr = err as Error & { arc?: ArcError };
+    const arcErr: ArcError = deferErr.arc
+      ? { ...deferErr.arc }
+      : { message: err.message || "Unexpected render error", stack: err.stack };
+    return { renderError: arcErr, rethrow: null };
+  }
+
+  static getDerivedStateFromProps(
+    props: RouteErrorBoundaryProps,
+    state: RouteErrorBoundaryState
+  ): Partial<RouteErrorBoundaryState> | null {
+    if (props.resetKey !== state.resetKey) {
+      return { renderError: null, rethrow: null, resetKey: props.resetKey };
+    }
+    return null;
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    if ((error as ConfigError)[ARC_CONFIG_ERROR]) {
+      return;
+    }
+    const deferErr = error as Error & { arc?: ArcError };
+    const arcErr: ArcError = deferErr.arc
+      ? { ...deferErr.arc }
+      : { message: error.message || "Unexpected render error", stack: info.componentStack ?? error.stack };
+    this.props.onRenderError?.(arcErr);
+  }
+
+  private handleReset = () => {
+    this.setState({ renderError: null, rethrow: null });
+    this.props.onReset();
+  };
+
+  render(): React.ReactNode {
+    if (this.state.rethrow) {
+      throw this.state.rethrow;
+    }
+    const activeError = this.props.routeError ?? this.state.renderError;
+    if (activeError) {
+      const Fallback = this.props.Fallback;
+      return <Fallback error={activeError} reset={this.handleReset} />;
+    }
+    return this.props.children;
+  }
 }
 
 export function ArcProvider({
   routes,
+  errorFallback,
   initialPayload,
   fetchImpl,
 }: {
   routes: RouteMap;
+  errorFallback?: React.ComponentType<RouteErrorProps>;
   initialPayload?: InitPayload;
   fetchImpl?: typeof fetch;
 }) {
@@ -334,13 +474,14 @@ export function ArcProvider({
     const init = initialPayload ?? window.__ARC_INIT__ ?? { url: "/", chain: [], matches: [] };
     const store = initStoreRef.current!;
     const buffered = window.__ARC_DEFER__?.splice(0) ?? [];
-    let error: ArcError | null = null;
+    let deferErr: ArcError | null = null;
     for (const f of buffered) {
       store.push(f);
       if (init.dev) earlyFramesRef.current.push({ frame: f, at: performance.now() });
-      error = error ?? deferError(f);
+      deferErr = deferErr ?? deferError(f);
     }
-    return { ...buildInitialState(init, store), error };
+    const base = buildInitialState(init, store);
+    return { ...base, error: base.error ?? deferErr };
   });
 
   const stateRef = useRef(state);
@@ -424,7 +565,13 @@ export function ArcProvider({
   }, [pushDefer]);
 
   const applyInitFrame = useCallback(
-    (frame: InitPayload, store: DeferStore, history: HistoryUpdate, hash = "") => {
+    (
+      frame: InitPayload,
+      store: DeferStore,
+      history: HistoryUpdate,
+      hash = "",
+      routeError: ArcError | null = null
+    ) => {
       const headByID = { ...stateRef.current.headByID, ...frame.heads };
       if (frame.heads) {
         applyHead(resolveHead(frame.chain, headByID));
@@ -442,7 +589,7 @@ export function ArcProvider({
       startTransition(() => {
         setState((prev) => {
           const nextData: Record<string, unknown> = { ...prev.dataByID };
-          for (const m of frame.matches) {
+          for (const m of frame.matches ?? []) {
             nextData[m.id] = reviveData(m.data, store);
           }
           return {
@@ -451,7 +598,7 @@ export function ArcProvider({
             dataByID: nextData,
             params: frame.params ?? {},
             navigating: false,
-            error: null,
+            error: routeError,
             buildError: prev.buildError,
             dev: frame.dev ?? prev.dev,
             headByID: { ...prev.headByID, ...frame.heads },
@@ -518,7 +665,11 @@ export function ArcProvider({
           if (frame.kind === "error") {
             const error = frameError(frame, res.status);
             req?.update({ end: performance.now(), error: error.message });
-            setError(error);
+            if (Array.isArray(frame.chain) && typeof frame.url === "string") {
+              applyInitFrame(frame as unknown as InitPayload, navStore, history, hash, error);
+            } else {
+              setError(error);
+            }
             return;
           }
           if (frame.kind === "init") {
@@ -643,7 +794,20 @@ export function ArcProvider({
           return;
         }
         if (frame.kind === "error") {
-          setError(frameError(frame, res.status));
+          const error = frameError(frame, res.status);
+          if (Array.isArray(frame.chain) && typeof frame.url === "string") {
+            sawInitOrRedirect = true;
+            const errPayload = frame as unknown as InitPayload;
+            applyInitFrame(
+              errPayload,
+              revalStore,
+              errPayload.url !== stateRef.current.url ? "push" : "none",
+              "",
+              error
+            );
+          } else {
+            setError(error);
+          }
           return;
         }
         if (frame.kind === "init") {
@@ -668,12 +832,14 @@ export function ArcProvider({
   );
 
   const rootID = state.chain[0];
-  const RootComp = rootID ? routes[rootID] : null;
+  const rootEntry = rootID ? resolveRouteEntry(routes[rootID]) : { Component: null, ErrorComponent: null };
+  const RootComp = rootEntry.Component;
   const DevRoot = devTools?.Root;
   if (rootID && !RootComp && !DevRoot) throw missingRouteError(rootID);
 
   const value: RouterContextValue = {
     routes,
+    errorFallback,
     state,
     depth: 0,
     navigate,
@@ -684,17 +850,33 @@ export function ArcProvider({
     fetch: fetchFn,
   };
 
+  const errorOwner = resolveErrorOwner(state.chain, routes, state.error);
+  const rootRouteError = rootID && errorOwner === rootID ? state.error : null;
+  const RootFallback = rootEntry.ErrorComponent ?? errorFallback ?? DefaultErrorFallback;
+  const resetKey = `${state.revision}:${state.url}`;
+  const onRenderError = DevRoot ? setError : undefined;
+
+  const rootTree = RootComp ? (
+    <RouteErrorBoundary
+      resetKey={resetKey}
+      routeError={rootRouteError}
+      Fallback={RootFallback}
+      onReset={revalidate}
+      onRenderError={onRenderError}
+    >
+      <RootComp />
+    </RouteErrorBoundary>
+  ) : null;
+
   if (!DevRoot) {
-    return RootComp ? (
-      <RouterContext.Provider value={value}>
-        <RootComp />
-      </RouterContext.Provider>
+    return rootTree ? (
+      <RouterContext.Provider value={value}>{rootTree}</RouterContext.Provider>
     ) : null;
   }
 
   return (
     <RouterContext.Provider value={value}>
-      <DevRoot>{RootComp ? <RootComp /> : <MissingRoute id={rootID} />}</DevRoot>
+      <DevRoot>{rootTree ?? <MissingRoute id={rootID} />}</DevRoot>
     </RouterContext.Provider>
   );
 }
@@ -718,11 +900,37 @@ export function Outlet() {
   const nextDepth = ctx.depth + 1;
   const nextID = ctx.state.chain[nextDepth];
   if (!nextID) return null;
-  const Comp = ctx.routes[nextID];
-  if (!Comp) throw missingRouteError(nextID);
+  const entry = resolveRouteEntry(ctx.routes[nextID]);
+  const Comp = entry.Component;
+  const errorOwner = resolveErrorOwner(ctx.state.chain, ctx.routes, ctx.state.error);
+  const routeError = errorOwner === nextID ? ctx.state.error : null;
+  if (!Comp && !routeError) throw missingRouteError(nextID);
+
+  const catchHere =
+    Boolean(entry.ErrorComponent) || !hasAncestorErrorComponent(ctx.state.chain, nextDepth, ctx.routes);
+  const Fallback = entry.ErrorComponent ?? ctx.errorFallback ?? DefaultErrorFallback;
+  const resetKey = `${ctx.state.revision}:${ctx.state.url}`;
+  const onRenderError = ctx.state.dev ? ctx.setError : undefined;
+
+  const child = routeError ? (
+    <Fallback error={routeError} reset={ctx.revalidate} />
+  ) : catchHere ? (
+    <RouteErrorBoundary
+      resetKey={resetKey}
+      routeError={null}
+      Fallback={Fallback}
+      onReset={ctx.revalidate}
+      onRenderError={onRenderError}
+    >
+      {Comp ? <Comp /> : null}
+    </RouteErrorBoundary>
+  ) : Comp ? (
+    <Comp />
+  ) : null;
+
   return (
     <RouterContext.Provider value={{ ...ctx, depth: nextDepth }}>
-      <Comp />
+      {child}
     </RouterContext.Provider>
   );
 }

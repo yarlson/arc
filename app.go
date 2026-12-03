@@ -1,6 +1,7 @@
 package arc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,16 +18,19 @@ const defaultMaxActionBytes int64 = 1 << 20 // 1 MiB
 
 // App coordinates routes, loaders, actions, asset serving, and TypeScript generation.
 type App struct {
-	mux           *http.ServeMux
-	pageMux       *http.ServeMux
-	routes        []*Route
-	routesByID    map[string]*Route
-	actions       []registeredAction
-	actionsByName map[string]registeredAction
-	entryJS       string
-	entryCSS      []string
-	devServerURL  string
-	devEntry      string
+	mux              *http.ServeMux
+	pageMux          *http.ServeMux
+	routes           []*Route
+	routesByID       map[string]*Route
+	notFoundRoute    *Route
+	actions          []registeredAction
+	actionsByName    map[string]registeredAction
+	actionMiddleware []func(http.Handler) http.Handler
+	entryJS          string
+	entryCSS         []string
+	assetsConfigured bool
+	devServerURL     string
+	devEntry         string
 	// devGeneration identifies the `arc dev` build that runs this process.
 	devGeneration  string
 	maxActionBytes int64
@@ -42,6 +46,19 @@ func WithEntry(jsPath string, cssPaths ...string) Option {
 	return func(a *App) {
 		a.entryJS = jsPath
 		a.entryCSS = append([]string(nil), cssPaths...)
+		a.assetsConfigured = true
+	}
+}
+
+// WithActionMiddleware attaches standard net/http middleware that runs before
+// every registered action handler (and before any per-action ActionUse middleware).
+func WithActionMiddleware(mw ...func(http.Handler) http.Handler) Option {
+	return func(a *App) {
+		for _, fn := range mw {
+			if fn != nil {
+				a.actionMiddleware = append(a.actionMiddleware, fn)
+			}
+		}
 	}
 }
 
@@ -86,7 +103,222 @@ func New(opts ...Option) *App {
 
 // Handler returns the root http.Handler protected by Go's CrossOriginProtection.
 func (a *App) Handler() http.Handler {
-	return a.csrf.Handler(a.mux)
+	var root http.Handler = a.mux
+	if a.notFoundRoute != nil {
+		notFoundHandler := a.pageHandler(a.notFoundRoute, http.StatusNotFound)
+		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h, pattern := a.mux.Handler(r)
+			if pattern != "" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+				a.mux.ServeHTTP(w, r)
+				return
+			}
+			probe := &responseProbe{header: make(http.Header)}
+			h.ServeHTTP(probe, r)
+			if probe.code == http.StatusNotFound {
+				notFoundHandler.ServeHTTP(w, r)
+				return
+			}
+			for k, vals := range probe.header {
+				w.Header()[k] = append([]string(nil), vals...)
+			}
+			if probe.code != 0 {
+				w.WriteHeader(probe.code)
+			}
+			_, _ = w.Write(probe.body.Bytes())
+		})
+	}
+	return a.csrf.Handler(root)
+}
+
+type responseProbe struct {
+	header http.Header
+	code   int
+	body   bytes.Buffer
+}
+
+func (p *responseProbe) Header() http.Header { return p.header }
+func (p *responseProbe) WriteHeader(code int) {
+	if p.code == 0 {
+		p.code = code
+	}
+}
+func (p *responseProbe) Write(b []byte) (int, error) {
+	if p.code == 0 {
+		p.code = http.StatusOK
+	}
+	return p.body.Write(b)
+}
+
+// ndjsonRedirectWriter intercepts middleware 3xx redirects on soft-nav requests
+// and emits an NDJSON redirect frame instead of an opaque fetch redirect.
+type ndjsonRedirectWriter struct {
+	w           http.ResponseWriter
+	passed      bool
+	intercepted bool
+	wroteHeader bool
+}
+
+func (n *ndjsonRedirectWriter) Header() http.Header         { return n.w.Header() }
+func (n *ndjsonRedirectWriter) Unwrap() http.ResponseWriter { return n.w }
+
+func (n *ndjsonRedirectWriter) WriteHeader(code int) {
+	if n.passed {
+		n.w.WriteHeader(code)
+		return
+	}
+	if n.wroteHeader {
+		return
+	}
+	n.wroteHeader = true
+	if code >= 300 && code < 400 {
+		loc := n.w.Header().Get("Location")
+		n.w.Header().Del("Location")
+		n.intercepted = true
+		target, ok := sanitizeRelativePath(loc)
+		if !ok {
+			http.Error(n.w, "invalid redirect target", http.StatusBadRequest)
+			return
+		}
+		n.w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		n.w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(n.w).Encode(map[string]any{
+			"kind":     "redirect",
+			"location": target,
+		})
+		return
+	}
+	n.w.WriteHeader(code)
+}
+
+func (n *ndjsonRedirectWriter) Write(p []byte) (int, error) {
+	if n.intercepted {
+		return len(p), nil
+	}
+	if !n.wroteHeader && !n.passed {
+		n.wroteHeader = true
+	}
+	return n.w.Write(p)
+}
+
+// revalResponseWriter captures middleware short-circuits during single-round-trip
+// action revalidation and writes an NDJSON frame onto the already-open stream.
+type revalResponseWriter struct {
+	w      http.ResponseWriter
+	header http.Header
+	status int
+	body   bytes.Buffer
+	passed bool
+}
+
+func (rw *revalResponseWriter) Header() http.Header {
+	if rw.passed {
+		return rw.w.Header()
+	}
+	return rw.header
+}
+
+func (rw *revalResponseWriter) Unwrap() http.ResponseWriter { return rw.w }
+
+func (rw *revalResponseWriter) WriteHeader(code int) {
+	if rw.passed {
+		rw.w.WriteHeader(code)
+		return
+	}
+	if rw.status == 0 {
+		rw.status = code
+	}
+}
+
+func (rw *revalResponseWriter) Write(p []byte) (int, error) {
+	if rw.passed {
+		return rw.w.Write(p)
+	}
+	if rw.status == 0 {
+		rw.status = http.StatusOK
+	}
+	if rw.body.Len() < 4096 {
+		remain := 4096 - rw.body.Len()
+		chunk := p
+		if len(chunk) > remain {
+			chunk = chunk[:remain]
+		}
+		_, _ = rw.body.Write(chunk)
+	}
+	return len(p), nil
+}
+
+func (rw *revalResponseWriter) finish() {
+	if rw.passed {
+		return
+	}
+	enc := json.NewEncoder(rw.w)
+	rc := http.NewResponseController(rw.w)
+	if rw.status >= 300 && rw.status < 400 {
+		if target, ok := sanitizeRelativePath(rw.header.Get("Location")); ok {
+			_ = enc.Encode(map[string]any{
+				"kind":     "redirect",
+				"location": target,
+			})
+			_ = rc.Flush()
+		}
+		return
+	}
+	if rw.status >= 400 {
+		msg := strings.TrimSpace(rw.body.String())
+		if msg == "" {
+			msg = http.StatusText(rw.status)
+		}
+		_ = enc.Encode(map[string]any{
+			"kind": "error",
+			"error": map[string]any{
+				"status":  rw.status,
+				"message": msg,
+			},
+		})
+		_ = rc.Flush()
+	}
+}
+
+func (a *App) pageHandler(rt *Route, status int) http.Handler {
+	mw := rt.chainMiddleware()
+	if len(mw) == 0 {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			a.servePageWithStatus(w, r, rt, status)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !wantsNDJSON(r) {
+			wrapped := wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				a.servePageWithStatus(w, r, rt, status)
+			}), mw)
+			wrapped.ServeHTTP(w, r)
+			return
+		}
+		nw := &ndjsonRedirectWriter{w: w}
+		wrapped := wrapMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			nw.passed = true
+			a.servePageWithStatus(w, r, rt, status)
+		}), mw)
+		wrapped.ServeHTTP(nw, r)
+	})
+}
+
+func (a *App) revalHandler(rt *Route) http.Handler {
+	mw := rt.chainMiddleware()
+	if len(mw) == 0 {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			a.serveRevalidatedPage(w, r, rt)
+		})
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rw := &revalResponseWriter{w: w, header: make(http.Header)}
+		wrapped := wrapMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			rw.passed = true
+			a.serveRevalidatedPage(w, r, rt)
+		}), mw)
+		wrapped.ServeHTTP(rw, r)
+		rw.finish()
+	})
 }
 
 // Handle registers an additional standard http.Handler on the underlying ServeMux.
@@ -158,7 +390,7 @@ func parseLoadedHeader(raw string) map[string]bool {
 	return skip
 }
 
-func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
+func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *Route, status int) {
 	start := time.Now()
 	isNDJSON := wantsNDJSON(r)
 	var skip map[string]bool
@@ -171,14 +403,15 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 
 	res, err := runChain(sctx, r, leaf, skip)
 	if err != nil {
-		stream.abort()
 		var redir *RedirectError
 		if errors.As(err, &redir) {
+			stream.abort()
 			target, ok := sanitizeRelativePath(redir.URL)
 			if !ok {
 				http.Error(w, "invalid redirect target", http.StatusBadRequest)
 				return
 			}
+			res.response.apply(w.Header())
 			if isNDJSON {
 				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -190,20 +423,21 @@ func (a *App) servePage(w http.ResponseWriter, r *http.Request, leaf *Route) {
 			http.Redirect(w, r, target, redir.Code)
 			return
 		}
-		a.writeLoaderError(w, r, isNDJSON, err)
+		a.writeLoaderError(w, r, isNDJSON, stream, res, err)
 		return
 	}
 	stream.closeWhenDone()
+	res.response.apply(w.Header())
 
 	if a.devMode() {
 		a.logger.Info("arc: page", "method", r.Method, "path", r.URL.Path, "ndjson", isNDJSON,
 			"loaders", time.Since(start), "timing_ms", res.timingMS)
 	}
 	if isNDJSON {
-		a.writeNDJSONRoute(w, r, stream, res)
+		a.writeNDJSONRoute(w, r, stream, res, status)
 		return
 	}
-	a.writeHTMLRoute(w, r, stream, res)
+	a.writeHTMLRoute(w, r, stream, res, status, nil)
 }
 
 func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf *Route) {
@@ -212,9 +446,9 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 
 	res, err := runChain(sctx, r, leaf, nil)
 	if err != nil {
-		stream.abort()
 		var redir *RedirectError
 		if errors.As(err, &redir) {
+			stream.abort()
 			if target, ok := sanitizeRelativePath(redir.URL); ok {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"kind":     "redirect",
@@ -224,9 +458,30 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 			}
 			return
 		}
+		var statusErr *StatusError
+		if errors.As(err, &statusErr) {
+			stream.closeWhenDone()
+			rc := http.NewResponseController(w)
+			enc := json.NewEncoder(w)
+			frame := a.errorFramePayload(r, res, a.statusErrorPayload(err, statusErr))
+			if err := enc.Encode(frame); err != nil {
+				return
+			}
+			_ = rc.Flush()
+			streamNDJSONDefers(r.Context(), w, rc, enc, stream)
+			return
+		}
+		stream.abort()
 		f := a.logFailure("arc: loader failed", r, err)
 		if a.devMode() {
 			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "error", "error": withSnippet(f)})
+			_ = http.NewResponseController(w).Flush()
+		} else {
+			_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, map[string]any{
+				"status":  http.StatusInternalServerError,
+				"message": "loader error",
+				"route":   f.Route,
+			}))
 			_ = http.NewResponseController(w).Flush()
 		}
 		return
@@ -235,7 +490,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
-	if err := enc.Encode(a.initPayload(r, res, true)); err != nil {
+	if err := enc.Encode(a.initPayload(r, res, true, nil)); err != nil {
 		return
 	}
 	_ = rc.Flush()
@@ -262,7 +517,7 @@ func headPayloads(heads map[string]Head) map[string]headPayload {
 
 // initPayload builds the route state the client mounts. NDJSON frames carry
 // kind and title; the inline HTML payload does not, because Go renders <head>.
-func (a *App) initPayload(r *http.Request, res chainResult, frame bool) map[string]any {
+func (a *App) initPayload(r *http.Request, res chainResult, frame bool, routeErr any) map[string]any {
 	p := map[string]any{
 		"url":     r.URL.RequestURI(),
 		"chain":   res.chainIDs,
@@ -276,6 +531,9 @@ func (a *App) initPayload(r *http.Request, res chainResult, frame bool) map[stri
 		p["kind"] = "init"
 		p["title"] = res.head.Title
 	}
+	if routeErr != nil {
+		p["error"] = routeErr
+	}
 	if a.devMode() {
 		p["dev"] = map[string]any{
 			"timingMs":   res.timingMS,
@@ -286,11 +544,23 @@ func (a *App) initPayload(r *http.Request, res chainResult, frame bool) map[stri
 	return p
 }
 
-func (a *App) writeNDJSONRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult) {
+func (a *App) errorFramePayload(r *http.Request, res chainResult, routeErr any) map[string]any {
+	p := a.initPayload(r, res, false, routeErr)
+	p["kind"] = "error"
+	if res.head.Title != "" {
+		p["title"] = res.head.Title
+	}
+	return p
+}
+
+func (a *App) writeNDJSONRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult, status int) {
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	if status != http.StatusOK && status != 0 {
+		w.WriteHeader(status)
+	}
 	enc := json.NewEncoder(w)
-	if err := enc.Encode(a.initPayload(r, res, true)); err != nil {
+	if err := enc.Encode(a.initPayload(r, res, true, nil)); err != nil {
 		return
 	}
 	_ = rc.Flush()
@@ -314,8 +584,11 @@ func streamNDJSONDefers(ctx context.Context, w http.ResponseWriter, rc *http.Res
 	}
 }
 
-func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult) {
-	initJSON, err := safeScriptJSON(a.initPayload(r, res, false))
+func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult, status int, routeErr any) {
+	if status == 0 {
+		status = http.StatusOK
+	}
+	initJSON, err := safeScriptJSON(a.initPayload(r, res, false, routeErr))
 	if err != nil {
 		stream.abort()
 		http.Error(w, "failed to serialize loader state", http.StatusInternalServerError)
@@ -323,15 +596,20 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 	}
 
 	// Emit modulepreload on 200 OK rather than 103 Early Hints so httptest.ResponseRecorder works cleanly.
-	if !a.devMode() && a.entryJS != "" {
+	if status == http.StatusOK && !a.devMode() && a.entryJS != "" {
 		w.Header().Add("Link", fmt.Sprintf("<%s>; rel=modulepreload", a.entryJS))
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
+
+	head := res.head
+	if routeErr != nil && head.Title == "" {
+		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
+	}
 
 	rc := http.NewResponseController(w)
 	if err := shellTmpl.Execute(w, map[string]any{
-		"Head":      res.head,
+		"Head":      head,
 		"EntryJS":   a.entryJS,
 		"CSS":       a.entryCSS,
 		"DevOrigin": a.devServerURL,

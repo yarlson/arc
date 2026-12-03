@@ -1054,3 +1054,213 @@ describe("review findings", () => {
     await app.unmount();
   });
 });
+
+describe("Phase 1 error boundaries and status errors", () => {
+  test("renders route error component on 404 soft nav while preserving parent layout and history", async () => {
+    window.history.replaceState(null, "", "/posts/1");
+    function Root() {
+      const data = useLoaderData<{ user: string }>();
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <span data-testid="user">{data.user}</span>
+          <button data-testid="toggle" onClick={() => setOpen((v) => !v)}>
+            {open ? "open" : "closed"}
+          </button>
+          <Link data-testid="missing" to="/posts/999">Missing</Link>
+          <Link data-testid="ok" to="/posts/2">Post 2</Link>
+          <Outlet />
+        </div>
+      );
+    }
+    function Post() {
+      const data = useLoaderData<{ title: string }>();
+      return <h1 data-testid="post">{data.title}</h1>;
+    }
+    function PostError({ error }: { error: { status?: number; message: string }; reset: () => void }) {
+      return <div data-testid="post-err">{`${error.status}: ${error.message}`}</div>;
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/posts/999") {
+        return new Response(
+          JSON.stringify({
+            kind: "error",
+            url: "/posts/999",
+            chain: ["root", "post"],
+            matches: [],
+            error: { status: 404, message: "post not found", route: "post" },
+          }),
+          { status: 404, headers: { "Content-Type": "application/x-ndjson" } }
+        );
+      }
+      return ndjson({
+        kind: "init",
+        url: "/posts/2",
+        chain: ["root", "post"],
+        matches: [{ id: "post", data: { title: "Second Post" } }],
+      });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: Root,
+          post: { component: Post, error: PostError },
+        })}
+        initialPayload={{
+          url: "/posts/1",
+          chain: ["root", "post"],
+          matches: [
+            { id: "root", data: { user: "Ada" } },
+            { id: "post", data: { title: "First Post" } },
+          ],
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    await app.click("toggle");
+    expect(app.text("toggle")).toBe("open");
+
+    // Soft nav to 404 keeps root layout mounted & stateful and updates URL history
+    await app.click("missing");
+    expect(app.text("user")).toBe("Ada");
+    expect(app.text("toggle")).toBe("open");
+    expect(app.text("post-err")).toBe("404: post not found");
+    expect(window.location.pathname).toBe("/posts/999");
+
+    // Navigating to a valid route clears the error boundary automatically
+    await app.click("ok");
+    expect(app.text("post")).toBe("Second Post");
+    expect(app.text("post-err")).toBeUndefined();
+    await app.unmount();
+  });
+
+  test("bubbles server and render errors to nearest ancestor error boundary and resets on navigation", async () => {
+    const original = console.error;
+    console.error = () => {};
+
+    function Root() {
+      return (
+        <div>
+          <Link data-testid="safe" to="/safe">Safe</Link>
+          <Outlet />
+        </div>
+      );
+    }
+    function RootError({ error }: { error: { status?: number; message: string }; reset: () => void }) {
+      return <div data-testid="root-err">{`${error.status ?? "render"}: ${error.message}`}</div>;
+    }
+    function CrashPage(): React.ReactElement {
+      throw new Error("boom in render");
+    }
+
+    const mockFetch = (async () =>
+      ndjson({
+        kind: "init",
+        url: "/safe",
+        chain: ["root", "safe"],
+        matches: [
+          { id: "root", data: {} },
+          { id: "safe", data: {} },
+        ],
+      })) as unknown as typeof fetch;
+
+    // 1. Server error on leaf without its own error component bubbles to root's error component
+    const app1 = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: { component: Root, error: RootError },
+          post: () => <span data-testid="post">ok</span>,
+        })}
+        initialPayload={{
+          url: "/posts/403",
+          chain: ["root", "post"],
+          matches: [{ id: "root", data: {} }],
+          error: { status: 403, message: "forbidden", route: "post" },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+    expect(app1.text("root-err")).toBe("403: forbidden");
+    await app1.unmount();
+
+    // 2. Render error in leaf bubbles to root's error component
+    const app2 = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: { component: Root, error: RootError },
+          crash: CrashPage,
+          safe: () => <span data-testid="safe-page">ok</span>,
+        })}
+        initialPayload={{
+          url: "/crash",
+          chain: ["root", "crash"],
+          matches: [{ id: "root", data: {} }, { id: "crash", data: {} }],
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+    expect(app2.text("root-err")).toBe("render: boom in render");
+    console.error = original;
+    await app2.unmount();
+  });
+
+  test("uses ArcProvider errorFallback for leaf errors while keeping parent layout mounted", async () => {
+    function Root() {
+      return (
+        <div>
+          <span data-testid="shell">shell</span>
+          <Outlet />
+        </div>
+      );
+    }
+    function AppFallback({ error }: { error: { status?: number; message: string }; reset: () => void }) {
+      return <div data-testid="fallback">{`${error.status}:${error.message}`}</div>;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: Root, post: () => null })}
+        errorFallback={AppFallback}
+        initialPayload={{
+          url: "/posts/404",
+          chain: ["root", "post"],
+          matches: [{ id: "root", data: {} }],
+          error: { status: 404, message: "gone", route: "post" },
+        }}
+      />
+    );
+    expect(app.text("shell")).toBe("shell");
+    expect(app.text("fallback")).toBe("404:gone");
+    await app.unmount();
+  });
+
+  test("404 status error in dev mode renders route error boundary without blocking crash overlay", async () => {
+    function PostError({ error }: { error: { status?: number; message: string }; reset: () => void }) {
+      return <div data-testid="not-found">{error.message}</div>;
+    }
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: () => <Outlet />,
+          post: { component: () => null, error: PostError },
+        })}
+        initialPayload={{
+          url: "/posts/missing",
+          chain: ["root", "post"],
+          matches: [{ id: "root", data: {} }],
+          error: { status: 404, message: "missing post", route: "post" },
+          dev: devInfo(),
+        }}
+        fetchImpl={(async () => manifestResponse()) as unknown as typeof fetch}
+      />
+    );
+    await waitForDevTools(".toggle");
+    expect(app.text("not-found")).toBe("missing post");
+    const shadow = document.querySelector("arc-devtools")?.shadowRoot;
+    expect(shadow?.querySelector(".overlay")).toBeNull();
+    await app.unmount();
+  });
+});

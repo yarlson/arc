@@ -26,6 +26,7 @@ func WithAssets(fsys fs.FS) Option {
 		if entryJS, entryCSS, ok := readViteManifest(fsys); ok {
 			a.entryJS = entryJS
 			a.entryCSS = entryCSS
+			a.assetsConfigured = true
 		}
 		if sub, err := fs.Sub(fsys, "assets"); err == nil {
 			fileServer := http.StripPrefix("/assets/", http.FileServerFS(sub))

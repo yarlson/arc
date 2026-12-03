@@ -27,21 +27,44 @@ func ActionError(message string) error {
 	return &UserError{Message: message}
 }
 
+// ActionOption configures an Action registration.
+type ActionOption func(*actionConfig)
+
+type actionConfig struct {
+	middleware []func(http.Handler) http.Handler
+}
+
+// ActionUse attaches standard net/http middleware to an individual action.
+func ActionUse(mw ...func(http.Handler) http.Handler) ActionOption {
+	return func(c *actionConfig) {
+		for _, fn := range mw {
+			if fn != nil {
+				c.middleware = append(c.middleware, fn)
+			}
+		}
+	}
+}
+
 type registeredAction struct {
-	name    string
-	inType  reflect.Type
-	outType reflect.Type
-	invoke  func(ctx context.Context, r *http.Request) (any, error)
-	source  string
+	name       string
+	inType     reflect.Type
+	outType    reflect.Type
+	invoke     func(ctx context.Context, r *http.Request) (any, error)
+	middleware []func(http.Handler) http.Handler
+	source     string
 }
 
 // Action registers a named, typed server mutation exposed at POST /_arc/action/{name}.
-func Action[In, Out any](app *App, name string, fn func(context.Context, *http.Request, In) (Out, error)) {
+func Action[In, Out any](app *App, name string, fn func(context.Context, *http.Request, In) (Out, error), opts ...ActionOption) {
 	if name == "" {
 		panic("arc: action name must not be empty")
 	}
 	if _, exists := app.actionsByName[name]; exists {
 		panic("arc: duplicate action name: " + name)
+	}
+	var cfg actionConfig
+	for _, opt := range opts {
+		opt(&cfg)
 	}
 	reg := registeredAction{
 		name:    name,
@@ -54,7 +77,8 @@ func Action[In, Out any](app *App, name string, fn func(context.Context, *http.R
 			}
 			return fn(ctx, r, in)
 		},
-		source: callerSource(2),
+		middleware: cfg.middleware,
+		source:     callerSource(2),
 	}
 	app.actions = append(app.actions, reg)
 	app.actionsByName[name] = reg
@@ -82,6 +106,35 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	bag := newResponseBag()
+	r = r.WithContext(withResponseBag(r.Context(), bag))
+
+	run := func(w http.ResponseWriter, r *http.Request) {
+		a.executeAction(w, r, act, bag)
+	}
+
+	totalMW := len(a.actionMiddleware) + len(act.middleware)
+	if totalMW == 0 {
+		run(w, r)
+		return
+	}
+	mw := make([]func(http.Handler) http.Handler, 0, totalMW)
+	mw = append(mw, a.actionMiddleware...)
+	mw = append(mw, act.middleware...)
+
+	if !wantsNDJSON(r) {
+		wrapMiddleware(http.HandlerFunc(run), mw).ServeHTTP(w, r)
+		return
+	}
+	nw := &ndjsonRedirectWriter{w: w}
+	wrapped := wrapMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		nw.passed = true
+		run(w, r)
+	}), mw)
+	wrapped.ServeHTTP(nw, r)
+}
+
+func (a *App) executeAction(w http.ResponseWriter, r *http.Request, act registeredAction, bag *responseBag) {
 	out, err := invokeAction(act, r)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -101,11 +154,12 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid redirect target", http.StatusBadRequest)
 				return
 			}
-			a.writeActionResponse(w, r, nil, target, redir.Code)
+			a.writeActionResponse(w, r, bag, nil, target, redir.Code)
 			return
 		}
 		var userErr *UserError
 		if errors.As(err, &userErr) {
+			bag.apply(w.Header())
 			if wantsNDJSON(r) {
 				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 				w.WriteHeader(http.StatusUnprocessableEntity)
@@ -142,7 +196,7 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.writeActionResponse(w, r, out, "", http.StatusSeeOther)
+	a.writeActionResponse(w, r, bag, out, "", http.StatusSeeOther)
 }
 
 // invokeAction turns a panic in the action handler into an error, so the
@@ -161,7 +215,8 @@ func invokeAction(act registeredAction, r *http.Request) (out any, err error) {
 	return act.invoke(r.Context(), r)
 }
 
-func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, out any, redirectTo string, status int) {
+func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, bag *responseBag, out any, redirectTo string, status int) {
+	bag.apply(w.Header())
 	if !wantsNDJSON(r) {
 		target := redirectTo
 		if target == "" {
@@ -215,6 +270,7 @@ func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, out an
 	revalReq.RequestURI = revalPath
 	revalReq.Body = http.NoBody
 	revalReq.ContentLength = 0
+	bag.applyCookiesToRequest(revalReq)
 
 	_, pattern := a.pageMux.Handler(revalReq)
 	if pattern == "" {
