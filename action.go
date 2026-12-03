@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -14,10 +16,11 @@ import (
 	"strings"
 )
 
-// UserError is an explicit user-facing action error whose message is safe to
-// return to clients with HTTP 422.
+// UserError is an explicit user-facing action error whose message (and optional
+// per-field validation messages) is safe to return to clients with HTTP 422.
 type UserError struct {
 	Message string
+	Fields  map[string]string
 }
 
 func (e *UserError) Error() string { return e.Message }
@@ -25,6 +28,19 @@ func (e *UserError) Error() string { return e.Message }
 // ActionError creates an explicit user-facing error for action handlers.
 func ActionError(message string) error {
 	return &UserError{Message: message}
+}
+
+// ActionFieldErrors creates an explicit user-facing 422 validation error with
+// per-field error messages keyed by form/JSON field name.
+func ActionFieldErrors(message string, fields map[string]string) error {
+	if message == "" {
+		message = "validation failed"
+	}
+	var copied map[string]string
+	if len(fields) > 0 {
+		copied = maps.Clone(fields)
+	}
+	return &UserError{Message: message, Fields: copied}
 }
 
 // ActionOption configures an Action registration.
@@ -163,11 +179,15 @@ func (a *App) executeAction(w http.ResponseWriter, r *http.Request, act register
 			if wantsNDJSON(r) {
 				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 				w.WriteHeader(http.StatusUnprocessableEntity)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				frame := map[string]any{
 					"kind":  "action",
 					"ok":    false,
 					"error": userErr.Message,
-				})
+				}
+				if len(userErr.Fields) > 0 {
+					frame["fields"] = userErr.Fields
+				}
+				_ = json.NewEncoder(w).Encode(frame)
 				return
 			}
 			http.Error(w, userErr.Message, http.StatusUnprocessableEntity)
@@ -346,7 +366,54 @@ func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error 
 		}
 	}
 
-	return decodeFormValues(r.PostForm, dst)
+	if err := decodeFormValues(r.PostForm, dst); err != nil {
+		return err
+	}
+	if r.MultipartForm != nil {
+		decodeMultipartFiles(r.MultipartForm, dst)
+	}
+	return nil
+}
+
+var (
+	fileHeaderPtrType   = reflect.TypeFor[*multipart.FileHeader]()
+	fileHeaderSliceType = reflect.TypeFor[[]*multipart.FileHeader]()
+)
+
+func decodeMultipartFiles(form *multipart.Form, dst any) {
+	if form == nil || len(form.File) == 0 {
+		return
+	}
+	v := reflect.ValueOf(dst)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return
+	}
+	elem := v.Elem()
+	if elem.Kind() != reflect.Struct {
+		return
+	}
+	t := elem.Type()
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		key := jsonFieldName(field)
+		if key == "-" {
+			continue
+		}
+		files := form.File[key]
+		if len(files) == 0 {
+			continue
+		}
+		fv := elem.Field(i)
+		switch fv.Type() {
+		case fileHeaderPtrType:
+			fv.Set(reflect.ValueOf(files[0]))
+		case fileHeaderSliceType:
+			fv.Set(reflect.ValueOf(files))
+		}
+	}
 }
 
 func decodeFormValues(values url.Values, dst any) error {
@@ -362,6 +429,9 @@ func decodeFormValues(values url.Values, dst any) error {
 	for i := range t.NumField() {
 		field := t.Field(i)
 		if !field.IsExported() {
+			continue
+		}
+		if field.Type == fileHeaderPtrType || field.Type == fileHeaderSliceType {
 			continue
 		}
 		key := jsonFieldName(field)

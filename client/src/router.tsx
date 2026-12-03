@@ -146,7 +146,26 @@ interface RouterState {
   revision: number;
 }
 
-type ActionResult<Out = unknown> = { ok: boolean; data?: Out; error?: string };
+export type ActionResult<Out = unknown> = {
+  ok: boolean;
+  data?: Out;
+  error?: string;
+  fields?: Record<string, string>;
+};
+
+/** State exposed to descendants of `<Form>` via `useFormState()`. */
+export interface FormState {
+  pending: boolean;
+  error: string | null;
+  fieldErrors: Record<string, string>;
+}
+
+/** An in-flight server action tracked by `ArcProvider` for cross-component UI. */
+export interface PendingAction {
+  id: number;
+  name: string;
+  payload: unknown;
+}
 
 interface NavigateOptions {
   replace?: boolean;
@@ -160,6 +179,8 @@ interface RouterContextValue {
   navigate: (to: string, opts?: NavigateOptions) => Promise<void>;
   revalidate: () => Promise<void>;
   submitAction: <Out = unknown>(name: string, payload: unknown) => Promise<ActionResult<Out>>;
+  subscribePendingActions: (listener: () => void) => () => void;
+  getPendingActions: () => PendingAction[];
   setError: (error: ArcError | null) => void;
   /** Clears the shown request and build errors. */
   dismissErrors: () => void;
@@ -167,6 +188,8 @@ interface RouterContextValue {
 }
 
 const RouterContext = createContext<RouterContextValue | null>(null);
+const defaultFormState: FormState = { pending: false, error: null, fieldErrors: {} };
+const FormContext = createContext<FormState>(defaultFormState);
 
 declare global {
   interface Window {
@@ -488,6 +511,21 @@ export function ArcProvider({
   stateRef.current = state;
   const navAbortRef = useRef<AbortController | null>(null);
 
+  const pendingActionsRef = useRef<PendingAction[]>([]);
+  const pendingActionIDRef = useRef(1);
+  const pendingListenersRef = useRef(new Set<() => void>());
+  const subscribePendingActions = useCallback((listener: () => void) => {
+    pendingListenersRef.current.add(listener);
+    return () => {
+      pendingListenersRef.current.delete(listener);
+    };
+  }, []);
+  const getPendingActions = useCallback(() => pendingActionsRef.current, []);
+  const notifyPendingActions = useCallback((next: PendingAction[]) => {
+    pendingActionsRef.current = next;
+    for (const listener of pendingListenersRef.current) listener();
+  }, []);
+
   const registeredDevTools = useSyncExternalStore(subscribeDevTools, getDevTools, getDevTools);
   const devTools = state.dev ? registeredDevTools : null;
   const devToolsRef = useRef(devTools);
@@ -745,90 +783,115 @@ export function ArcProvider({
 
   const submitAction = useCallback(
     async <Out = unknown,>(name: string, payload: unknown): Promise<ActionResult<Out>> => {
-      const isFormBody = payload instanceof URLSearchParams;
-      const req = trace("action", name, isFormBody ? Object.fromEntries(payload) : payload);
-      const res = await fetchFn(`/_arc/action/${encodeURIComponent(name)}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": isFormBody
-            ? "application/x-www-form-urlencoded; charset=utf-8"
-            : "application/json",
-          Accept: "application/x-ndjson",
-          "X-Arc-Route": stateRef.current.url,
-        },
-        body: isFormBody ? payload.toString() : JSON.stringify(payload ?? {}),
-      });
-      req?.update({ status: res.status });
+      const isFormData = typeof FormData !== "undefined" && payload instanceof FormData;
+      const isFormParams = payload instanceof URLSearchParams;
+      const tracePayload = isFormParams ? Object.fromEntries(payload) : payload;
+      const req = trace("action", name, tracePayload);
 
-      if (!isNDJSONResponse(res)) {
-        const text = (await res.text()).trim();
-        const error = text || res.statusText || "action failed";
-        req?.update({ end: performance.now(), error });
-        return { ok: false, error };
+      const actionID = pendingActionIDRef.current++;
+      notifyPendingActions([...pendingActionsRef.current, { id: actionID, name, payload }]);
+
+      const headers: Record<string, string> = {
+        Accept: "application/x-ndjson",
+        "X-Arc-Route": stateRef.current.url,
+      };
+      let body: BodyInit;
+      if (isFormData) {
+        // Let fetch set the multipart boundary Content-Type header.
+        body = payload;
+      } else if (isFormParams) {
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8";
+        body = payload.toString();
+      } else {
+        headers["Content-Type"] = "application/json";
+        body = JSON.stringify(payload ?? {});
       }
 
-      const revalStore = new DeferStore();
-      let actionResult: ActionResult<Out> = { ok: res.ok };
-      let pendingRedirect: string | null = null;
-      let sawInitOrRedirect = false;
+      try {
+        const res = await fetchFn(`/_arc/action/${encodeURIComponent(name)}`, {
+          method: "POST",
+          headers,
+          body,
+        });
+        req?.update({ status: res.status });
 
-      await readNDJSON(res, (frame) => {
-        if (frame.kind === "action") {
-          actionResult = {
-            ok: Boolean(frame.ok),
-            data: frame.data as Out | undefined,
-            error: typeof frame.error === "string" ? frame.error : undefined,
-          };
-          req?.update({ end: performance.now(), result: frame.data, error: actionResult.error });
-          if (frame.dev) {
-            setError({ ...(frame.dev as ArcError), status: res.status });
-          }
-          if (typeof frame.redirect === "string" && frame.redirect !== "") {
-            pendingRedirect = frame.redirect;
-          }
-          return;
+        if (!isNDJSONResponse(res)) {
+          const text = (await res.text()).trim();
+          const error = text || res.statusText || "action failed";
+          req?.update({ end: performance.now(), error });
+          return { ok: false, error };
         }
-        if (frame.kind === "redirect" && typeof frame.location === "string") {
-          sawInitOrRedirect = true;
-          void navigate(frame.location, { replace: true });
-          return;
-        }
-        if (frame.kind === "error") {
-          const error = frameError(frame, res.status);
-          if (Array.isArray(frame.chain) && typeof frame.url === "string") {
+
+        const revalStore = new DeferStore();
+        let actionResult: ActionResult<Out> = { ok: res.ok };
+        let pendingRedirect: string | null = null;
+        let sawInitOrRedirect = false;
+
+        await readNDJSON(res, (frame) => {
+          if (frame.kind === "action") {
+            const fields =
+              frame.fields && typeof frame.fields === "object" && !Array.isArray(frame.fields)
+                ? (frame.fields as Record<string, string>)
+                : undefined;
+            actionResult = {
+              ok: Boolean(frame.ok),
+              data: frame.data as Out | undefined,
+              error: typeof frame.error === "string" ? frame.error : undefined,
+              fields,
+            };
+            req?.update({ end: performance.now(), result: frame.data, error: actionResult.error });
+            if (frame.dev) {
+              setError({ ...(frame.dev as ArcError), status: res.status });
+            }
+            if (typeof frame.redirect === "string" && frame.redirect !== "") {
+              pendingRedirect = frame.redirect;
+            }
+            return;
+          }
+          if (frame.kind === "redirect" && typeof frame.location === "string") {
             sawInitOrRedirect = true;
-            const errPayload = frame as unknown as InitPayload;
-            applyInitFrame(
-              errPayload,
-              revalStore,
-              errPayload.url !== stateRef.current.url ? "push" : "none",
-              "",
-              error
-            );
-          } else {
-            setError(error);
+            void navigate(frame.location, { replace: true });
+            return;
           }
-          return;
-        }
-        if (frame.kind === "init") {
-          sawInitOrRedirect = true;
-          const init = frame as unknown as InitPayload;
-          req?.update({ loaders: init.dev?.timingMs });
-          applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
-          return;
-        }
-        if (frame.kind === "defer") {
-          pushDefer(revalStore, req, frame as unknown as DeferFrame);
-        }
-      });
+          if (frame.kind === "error") {
+            const error = frameError(frame, res.status);
+            if (Array.isArray(frame.chain) && typeof frame.url === "string") {
+              sawInitOrRedirect = true;
+              const errPayload = frame as unknown as InitPayload;
+              applyInitFrame(
+                errPayload,
+                revalStore,
+                errPayload.url !== stateRef.current.url ? "push" : "none",
+                "",
+                error
+              );
+            } else {
+              setError(error);
+            }
+            return;
+          }
+          if (frame.kind === "init") {
+            sawInitOrRedirect = true;
+            const init = frame as unknown as InitPayload;
+            req?.update({ loaders: init.dev?.timingMs });
+            applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
+            return;
+          }
+          if (frame.kind === "defer") {
+            pushDefer(revalStore, req, frame as unknown as DeferFrame);
+          }
+        });
 
-      if (pendingRedirect && !sawInitOrRedirect) {
-        void navigate(pendingRedirect, { replace: true });
+        if (pendingRedirect && !sawInitOrRedirect) {
+          void navigate(pendingRedirect, { replace: true });
+        }
+
+        return actionResult;
+      } finally {
+        notifyPendingActions(pendingActionsRef.current.filter((a) => a.id !== actionID));
       }
-
-      return actionResult;
     },
-    [applyInitFrame, fetchFn, navigate, pushDefer, setError, trace]
+    [applyInitFrame, fetchFn, navigate, notifyPendingActions, pushDefer, setError, trace]
   );
 
   const rootID = state.chain[0];
@@ -845,6 +908,8 @@ export function ArcProvider({
     navigate,
     revalidate,
     submitAction,
+    subscribePendingActions,
+    getPendingActions,
     setError,
     dismissErrors,
     fetch: fetchFn,
@@ -978,21 +1043,46 @@ export function useNavigation() {
   };
 }
 
+/** Returns the currently in-flight actions for cross-component optimistic UI. */
+export function usePendingActions(): PendingAction[] {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("usePendingActions must be called inside ArcProvider");
+  return useSyncExternalStore(
+    ctx.subscribePendingActions,
+    ctx.getPendingActions,
+    ctx.getPendingActions
+  );
+}
+
+/** Returns submission state (`pending`, `error`, `fieldErrors`) for the nearest `<Form>`. */
+export function useFormState(): FormState {
+  return useContext(FormContext);
+}
+
 export function useAction<In = Record<string, unknown>, Out = unknown>(name: string) {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useAction must be called inside ArcProvider");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [data, setData] = useState<Out | undefined>(undefined);
 
+  const reset = useCallback(() => {
+    setError(null);
+    setFieldErrors({});
+    setData(undefined);
+  }, []);
+
   const submit = useCallback(
-    async (input: In) => {
+    async (input: In | FormData) => {
       setPending(true);
       setError(null);
+      setFieldErrors({});
       try {
         const res = await ctx.submitAction<Out>(name, input);
         if (!res.ok) {
           setError(res.error ?? "action failed");
+          setFieldErrors(res.fields ?? {});
         } else {
           setData(res.data);
         }
@@ -1004,7 +1094,7 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
     [ctx, name]
   );
 
-  return { submit, pending, error, data };
+  return { submit, pending, error, fieldErrors, data, reset };
 }
 
 export type ActionMap = Record<string, { input: unknown; output: unknown }>;
@@ -1017,9 +1107,13 @@ export type LinkProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & {
   replace?: boolean;
 };
 
-export type FormProps = Omit<React.FormHTMLAttributes<HTMLFormElement>, "action"> & {
+export type FormProps<Out = unknown> = Omit<
+  React.FormHTMLAttributes<HTMLFormElement>,
+  "action"
+> & {
   action: string;
-  onResult?: (res: { ok: boolean; data?: unknown; error?: string }) => void;
+  onResult?: (res: ActionResult<Out>) => void;
+  resetOnSuccess?: boolean;
 };
 
 /**
@@ -1046,8 +1140,8 @@ export function createTypedHooks<
       return useParams(routeID) as TParams[K];
     },
     Link: Link as (props: Omit<LinkProps, "to"> & { to: ArcHref<TPath> }) => React.ReactElement,
-    Form: Form as (
-      props: Omit<FormProps, "action"> & { action: keyof TActions & string }
+    Form: Form as <K extends keyof TActions & string>(
+      props: Omit<FormProps<TActions[K]["output"]>, "action"> & { action: K }
     ) => React.ReactElement,
   };
 }
@@ -1084,8 +1178,33 @@ export function Link({ to, replace, onClick, children, ...rest }: LinkProps) {
   );
 }
 
-export function Form({ action, onResult, onSubmit, children, ...rest }: FormProps) {
+function hasFileEntry(fd: FormData): boolean {
+  if (typeof File === "undefined") return false;
+  let found = false;
+  fd.forEach((v) => {
+    if (v instanceof File) found = true;
+  });
+  return found;
+}
+
+export function Form<Out = unknown>({
+  action,
+  onResult,
+  resetOnSuccess,
+  onSubmit,
+  children,
+  ...rest
+}: FormProps<Out>) {
   const ctx = useContext(RouterContext);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  const formState = useMemo<FormState>(
+    () => ({ pending, error, fieldErrors }),
+    [pending, error, fieldErrors]
+  );
+
   return (
     <form
       method="POST"
@@ -1095,19 +1214,40 @@ export function Form({ action, onResult, onSubmit, children, ...rest }: FormProp
         onSubmit?.(e);
         if (e.defaultPrevented || !ctx) return;
         e.preventDefault();
-        const fd = new FormData(e.currentTarget);
-        const params = new URLSearchParams();
-        fd.forEach((v, k) => {
-          if (typeof v === "string") {
-            params.append(k, v);
-          }
-        });
-        void ctx.submitAction(action, params).then((res) => {
-          onResult?.(res);
-        });
+        const formEl = e.currentTarget;
+        const fd = new FormData(formEl);
+        let payload: FormData | URLSearchParams;
+        if (rest.encType === "multipart/form-data" || hasFileEntry(fd)) {
+          payload = fd;
+        } else {
+          const params = new URLSearchParams();
+          fd.forEach((v, k) => {
+            if (typeof v === "string") {
+              params.append(k, v);
+            }
+          });
+          payload = params;
+        }
+        setPending(true);
+        setError(null);
+        setFieldErrors({});
+        void ctx
+          .submitAction<Out>(action, payload)
+          .then((res) => {
+            if (res.ok) {
+              if (resetOnSuccess) formEl.reset();
+            } else {
+              setError(res.error ?? "action failed");
+              setFieldErrors(res.fields ?? {});
+            }
+            onResult?.(res);
+          })
+          .finally(() => {
+            setPending(false);
+          });
       }}
     >
-      {children}
+      <FormContext.Provider value={formState}>{children}</FormContext.Provider>
     </form>
   );
 }

@@ -3,6 +3,7 @@ package arc_test
 import (
 	"bytes"
 	"context"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"testing"
@@ -159,6 +160,31 @@ func TestWriteTypesGivesEveryGoTypeItsOwnName(t *testing.T) {
 		}
 		if declared["ArcPath"] != 0 {
 			t.Errorf("order %v: a Go type took the framework name ArcPath:\n%s", order, got)
+		}
+	}
+}
+
+func TestWriteTypesMapsMultipartFileHeadersToFileTypes(t *testing.T) {
+	type uploadInput struct {
+		Avatar      *multipart.FileHeader   `json:"avatar"`
+		Attachments []*multipart.FileHeader `json:"attachments"`
+	}
+	app := arc.New()
+	arc.Action(app, "files.upload", func(ctx context.Context, r *http.Request, in uploadInput) (struct{}, error) {
+		return struct{}{}, nil
+	})
+
+	var buf bytes.Buffer
+	if err := app.WriteTypes(&buf); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	for _, want := range []string{
+		"avatar: File | null;",
+		"attachments: File[];",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in generated types:\n%s", want, got)
 		}
 	}
 }

@@ -11,12 +11,14 @@ Object.assign(globalThis, {
   Event: win.Event,
   MouseEvent: win.MouseEvent,
   FormData: win.FormData,
+  File: win.File,
+  Blob: win.Blob,
   navigator: win.navigator,
   IS_REACT_ACT_ENVIRONMENT: true,
 });
 
 import { describe, expect, test } from "bun:test";
-import React, { Suspense, use, useState, act } from "react";
+import React, { Suspense, use, useOptimistic, useState, startTransition, act } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArcProvider,
@@ -25,9 +27,11 @@ import {
   Outlet,
   defineRoutes,
   useAction,
+  useFormState,
   useLoaderData,
   useNavigation,
   useParams,
+  usePendingActions,
 } from "./index";
 import { createTypedHooks } from "./index";
 import { devTrace } from "./devtrace";
@@ -1261,6 +1265,294 @@ describe("Phase 1 error boundaries and status errors", () => {
     expect(app.text("not-found")).toBe("missing post");
     const shadow = document.querySelector("arc-devtools")?.shadowRoot;
     expect(shadow?.querySelector(".overlay")).toBeNull();
+    await app.unmount();
+  });
+});
+
+describe("Phase 2 multipart forms, field errors, and transitions", () => {
+  test("multipart Form and useAction send FormData without Content-Type and devtrace summarizes Files", async () => {
+    devTrace.clear();
+    let seenHeaders: Record<string, string> = {};
+    let seenBody: unknown = null;
+
+    function UploadPage() {
+      const upload = useAction<{ title: string }, { ok: boolean }>("files.upload");
+      return (
+        <div>
+          <Form action="files.upload" encType="multipart/form-data" data-testid="upload-form">
+            <input name="title" defaultValue="Pic" />
+            <button type="submit">Upload</button>
+          </Form>
+          <button
+            data-testid="prog-upload"
+            onClick={() => {
+              const fd = new FormData();
+              fd.append("title", "Avatar");
+              fd.append("avatar", new File(["hello"], "avatar.png", { type: "image/png" }));
+              void upload.submit(fd);
+            }}
+          >
+            Prog
+          </button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/_arc/dev/manifest") return manifestResponse();
+      seenHeaders = (init?.headers ?? {}) as Record<string, string>;
+      seenBody = init?.body;
+      return ndjson({ kind: "action", ok: true, data: { ok: true } });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: UploadPage })}
+        initialPayload={{ url: "/u", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. <Form encType="multipart/form-data"> sends FormData without Content-Type
+    await act(async () => {
+      const formEl = app.rootEl.querySelector('[data-testid="upload-form"]') as HTMLFormElement;
+      formEl.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(seenBody instanceof FormData).toBe(true);
+    expect(seenHeaders["Content-Type"]).toBeUndefined();
+
+    // 2. Programmatic useAction().submit(FormData) sends FormData and devtrace summarizes File
+    await app.click("prog-upload");
+    expect(seenBody instanceof FormData).toBe(true);
+    expect(seenHeaders["Content-Type"]).toBeUndefined();
+    const traceEntry = [...devTrace.list()].reverse().find((r) => r.kind === "action");
+    expect(traceEntry?.payload).toEqual({
+      title: "Avatar",
+      avatar: { file: "avatar.png", size: 5, type: "image/png" },
+    });
+    await app.unmount();
+  });
+
+  test("Form exposes fieldErrors via useFormState, supports resetOnSuccess, and typed onResult", async () => {
+    const { Form: TypedForm } = createTypedHooks<
+      { page: object },
+      { "posts.create": { input: { title: string }; output: { id: string } } }
+    >();
+
+    let attempt = 0;
+    let lastCreatedID = "";
+
+    function SubmitStatus() {
+      const { pending, error, fieldErrors } = useFormState();
+      return (
+        <div>
+          <span data-testid="pending">{String(pending)}</span>
+          <span data-testid="err">{error ?? ""}</span>
+          <span data-testid="field-title">{fieldErrors.title ?? ""}</span>
+        </div>
+      );
+    }
+
+    function Page() {
+      const actHook = useAction<{ title: string }, { id: string }>("posts.create");
+      return (
+        <div>
+          <TypedForm
+            action="posts.create"
+            resetOnSuccess
+            data-testid="form"
+            onResult={(res) => {
+              if (res.ok && res.data) lastCreatedID = res.data.id;
+            }}
+          >
+            <input name="title" defaultValue="" data-testid="input" />
+            <SubmitStatus />
+            <button type="submit">Save</button>
+          </TypedForm>
+          <button data-testid="hook-submit" onClick={() => void actHook.submit({ title: "" })}>
+            HookSubmit
+          </button>
+          <button data-testid="hook-reset" onClick={actHook.reset}>
+            HookReset
+          </button>
+          <span data-testid="hook-field">{actHook.fieldErrors.title ?? ""}</span>
+        </div>
+      );
+    }
+
+    const mockFetch = (async () => {
+      attempt++;
+      if (attempt === 1 || attempt === 3) {
+        return new Response(
+          JSON.stringify({
+            kind: "action",
+            ok: false,
+            error: "validation failed",
+            fields: { title: "title is required" },
+          }),
+          { status: 422, headers: { "Content-Type": "application/x-ndjson" } }
+        );
+      }
+      return ndjson({ kind: "action", ok: true, data: { id: "post-7" } });
+    }) as unknown as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    const formEl = app.rootEl.querySelector('[data-testid="form"]') as HTMLFormElement;
+    const inputEl = app.rootEl.querySelector('[data-testid="input"]') as HTMLInputElement;
+    inputEl.value = "Draft";
+
+    // Attempt 1 -> 422 with fieldErrors
+    await act(async () => {
+      formEl.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(app.text("err")).toBe("validation failed");
+    expect(app.text("field-title")).toBe("title is required");
+    expect(inputEl.value).toBe("Draft");
+
+    // Attempt 2 -> 200 clears errors, resets form, invokes typed onResult
+    await act(async () => {
+      formEl.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(app.text("err")).toBe("");
+    expect(app.text("field-title")).toBe("");
+    expect(lastCreatedID).toBe("post-7");
+    expect(inputEl.value).toBe("");
+
+    // Attempt 3 via useAction -> sets fieldErrors, then reset() clears it
+    await app.click("hook-submit");
+    expect(app.text("hook-field")).toBe("title is required");
+    await app.click("hook-reset");
+    expect(app.text("hook-field")).toBe("");
+
+    await app.unmount();
+  });
+
+  test("useOptimistic aligns with revalidation transitions and usePendingActions tracks active actions", async () => {
+    let release!: () => void;
+    let shouldFail = false;
+    const itemsOnServer = ["First"];
+
+    function Sidebar() {
+      const pending = usePendingActions();
+      return (
+        <span data-testid="pending-actions">
+          {pending.map((p) => `${p.name}:${(p.payload as { title: string }).title}`).join(",")}
+        </span>
+      );
+    }
+
+    function Page() {
+      const data = useLoaderData<{ items: string[] }>();
+      const create = useAction<{ title: string }, { ok: boolean }>("tasks.create");
+      const [optimisticItems, addOptimistic] = useOptimistic(
+        data.items,
+        (state: string[], next: string) => [...state, next]
+      );
+
+      const submitTitle = (title: string) => {
+        startTransition(async () => {
+          addOptimistic(title);
+          await create.submit({ title });
+        });
+      };
+
+      return (
+        <div>
+          <Sidebar />
+          <ul data-testid="items">
+            {optimisticItems.map((it, idx) => (
+              <li key={`${it}-${idx}`}>{it}</li>
+            ))}
+          </ul>
+          <button data-testid="add-ok" onClick={() => submitTitle("Second")}>
+            Add OK
+          </button>
+          <button data-testid="add-fail" onClick={() => submitTitle("WillRevert")}>
+            Add Fail
+          </button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (shouldFail) {
+        return new Response(
+          JSON.stringify({ kind: "action", ok: false, error: "rejected" }),
+          { status: 422, headers: { "Content-Type": "application/x-ndjson" } }
+        );
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { title: string };
+      itemsOnServer.push(parsed.title);
+      return ndjson(
+        { kind: "action", ok: true, data: { ok: true } },
+        {
+          kind: "init",
+          url: "/tasks",
+          chain: ["page"],
+          matches: [{ id: "page", data: { items: [...itemsOnServer] } }],
+        }
+      );
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/tasks", chain: ["page"], matches: [{ id: "page", data: { items: ["First"] } }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Optimistic add shows immediately & usePendingActions reports it while in-flight
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="add-ok"]') as HTMLElement).click();
+    });
+    expect([...app.rootEl.querySelectorAll('[data-testid="items"] li')].map((el) => el.textContent)).toEqual([
+      "First",
+      "Second",
+    ]);
+    expect(app.text("pending-actions")).toBe("tasks.create:Second");
+
+    // Resolve -> confirmed server state replaces optimistic state seamlessly & pending clears
+    await act(async () => {
+      release();
+    });
+    await flush();
+    expect([...app.rootEl.querySelectorAll('[data-testid="items"] li')].map((el) => el.textContent)).toEqual([
+      "First",
+      "Second",
+    ]);
+    expect(app.text("pending-actions")).toBe("");
+
+    // 2. Failed 422 reverts optimistic item automatically
+    shouldFail = true;
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="add-fail"]') as HTMLElement).click();
+    });
+    expect([...app.rootEl.querySelectorAll('[data-testid="items"] li')].map((el) => el.textContent)).toEqual([
+      "First",
+      "Second",
+      "WillRevert",
+    ]);
+    await act(async () => {
+      release();
+    });
+    await flush();
+    expect([...app.rootEl.querySelectorAll('[data-testid="items"] li')].map((el) => el.textContent)).toEqual([
+      "First",
+      "Second",
+    ]);
+    expect(app.text("pending-actions")).toBe("");
+
     await app.unmount();
   });
 });
