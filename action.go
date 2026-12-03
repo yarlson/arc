@@ -151,7 +151,22 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) executeAction(w http.ResponseWriter, r *http.Request, act registeredAction, bag *responseBag) {
+	var finish func(error)
+	if a.hooks.OnAction != nil {
+		var nextCtx context.Context
+		nextCtx, finish = a.hooks.OnAction(r.Context(), ActionEvent{
+			Name:   act.name,
+			Path:   r.URL.Path,
+			NDJSON: wantsNDJSON(r),
+		})
+		if nextCtx != nil {
+			r = r.WithContext(nextCtx)
+		}
+	}
 	out, err := invokeAction(act, r)
+	if finish != nil {
+		finish(err)
+	}
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {

@@ -51,6 +51,7 @@ type Route struct {
 	loader     func(ctx context.Context, r *http.Request) (any, error)
 	meta       func(data any) Head
 	middleware []func(http.Handler) http.Handler
+	cache      *CacheControl
 	dataType   reflect.Type
 	source     string
 }
@@ -86,6 +87,7 @@ type routeConfig struct {
 	parent     *Route
 	meta       func(data any) Head
 	middleware []func(http.Handler) http.Handler
+	cache      *CacheControl
 }
 
 // Parent attaches a route beneath a parent layout route.
@@ -174,6 +176,7 @@ func registerRoute[T any](app *App, pattern, id string, isLayout bool, loader fu
 		loader:     wrappedLoader,
 		meta:       cfg.meta,
 		middleware: cfg.middleware,
+		cache:      cfg.cache,
 		dataType:   reflect.TypeFor[T](),
 		source:     callerSource(3),
 	}
@@ -258,7 +261,7 @@ type panicError struct {
 
 func (e *panicError) Error() string { return fmt.Sprintf("panic: %v", e.value) }
 
-func runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry) (chainResult, error) {
+func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry) (chainResult, error) {
 	chain := leaf.chain()
 	results := make([]matchPayload, len(chain))
 	errs := make([]error, len(chain))
@@ -267,6 +270,7 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[stri
 	chainIDs := make([]string, len(chain))
 	layoutKeys := make(map[string]string)
 	skipped := make([]bool, len(chain))
+	isNDJSON := wantsNDJSON(r)
 	for i, node := range chain {
 		chainIDs[i] = node.ID
 		if node.IsLayout {
@@ -279,24 +283,52 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[stri
 	var wg sync.WaitGroup
 	for i, node := range chain {
 		if skipped[i] {
+			if node.cache != nil {
+				copied := *node.cache
+				bags[i] = &responseBag{cache: &copied}
+			}
 			continue
 		}
 		bag := newResponseBag()
+		if node.cache != nil {
+			copied := *node.cache
+			bag.cache = &copied
+		}
 		bags[i] = bag
 		wg.Add(1)
 		go func(idx int, nd *Route, b *responseBag) {
 			defer wg.Done()
 			start := time.Now()
+			nodeCtx := withResponseBag(context.WithValue(ctx, routeKey{}, nd.ID), b)
+			var finish func(error)
+			if a.hooks.OnLoader != nil {
+				var nextCtx context.Context
+				nextCtx, finish = a.hooks.OnLoader(nodeCtx, LoaderEvent{
+					RouteID: nd.ID,
+					Pattern: nd.Pattern,
+					Path:    r.URL.Path,
+					NDJSON:  isNDJSON,
+				})
+				if nextCtx != nil {
+					nodeCtx = nextCtx
+				}
+			}
+			var hookErr error
 			defer func() {
 				durations[idx] = time.Since(start)
 				if rec := recover(); rec != nil {
-					errs[idx] = &loaderError{route: nd, err: &panicError{value: rec, stack: debug.Stack()}}
+					pe := &panicError{value: rec, stack: debug.Stack()}
+					errs[idx] = &loaderError{route: nd, err: pe}
+					hookErr = pe
+				}
+				if finish != nil {
+					finish(hookErr)
 				}
 			}()
-			nodeCtx := withResponseBag(context.WithValue(ctx, routeKey{}, nd.ID), b)
 			data, err := nd.loader(nodeCtx, r)
 			if err != nil {
 				errs[idx] = err
+				hookErr = err
 				return
 			}
 			results[idx] = matchPayload{ID: nd.ID, Data: data}

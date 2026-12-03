@@ -36,6 +36,7 @@ type App struct {
 	maxActionBytes int64
 	csrf           *http.CrossOriginProtection
 	logger         *slog.Logger
+	hooks          Hooks
 }
 
 // Option configures an App instance.
@@ -406,7 +407,7 @@ func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := runChain(sctx, r, leaf, loaded)
+	res, err := a.runChain(sctx, r, leaf, loaded)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {
@@ -432,7 +433,7 @@ func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *
 		return
 	}
 	stream.closeWhenDone()
-	res.response.apply(w.Header())
+	res.response.applyPage(w.Header())
 
 	if a.devMode() {
 		a.logger.Info("arc: page", "method", r.Method, "path", r.URL.Path, "ndjson", isNDJSON,
@@ -449,7 +450,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := runChain(sctx, r, leaf, nil)
+	res, err := a.runChain(sctx, r, leaf, nil)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {

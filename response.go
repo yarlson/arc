@@ -20,6 +20,9 @@ type responseBag struct {
 	mu      sync.Mutex
 	headers []headerOp
 	cookies []*http.Cookie
+	cache   *CacheControl
+	// caches accumulates per-route policies when bags are merged across a chain.
+	caches []CacheControl
 }
 
 func newResponseBag() *responseBag {
@@ -102,12 +105,24 @@ func mergeResponseBags(bags []*responseBag) *responseBag {
 		b.mu.Lock()
 		merged.headers = append(merged.headers, b.headers...)
 		merged.cookies = append(merged.cookies, b.cookies...)
+		if b.cache != nil {
+			merged.caches = append(merged.caches, *b.cache)
+		}
+		merged.caches = append(merged.caches, b.caches...)
 		b.mu.Unlock()
 	}
 	return merged
 }
 
 func (b *responseBag) apply(dst http.Header) {
+	b.applyInternal(dst, false)
+}
+
+func (b *responseBag) applyPage(dst http.Header) {
+	b.applyInternal(dst, true)
+}
+
+func (b *responseBag) applyInternal(dst http.Header, includeCache bool) {
 	if b == nil {
 		return
 	}
@@ -126,6 +141,20 @@ func (b *responseBag) apply(dst http.Header) {
 	for _, c := range b.cookies {
 		if v := c.String(); v != "" {
 			dst.Add("Set-Cookie", v)
+		}
+	}
+	if !includeCache {
+		return
+	}
+	policies := b.caches
+	if b.cache != nil {
+		policies = append([]CacheControl{*b.cache}, policies...)
+	}
+	hasSetCookie := len(b.cookies) > 0 || len(dst.Values("Set-Cookie")) > 0
+	if cc, noStore, ok := formatMergedCacheControl(policies, hasSetCookie); ok {
+		dst.Set("Cache-Control", cc)
+		if !noStore {
+			addVaryTokens(dst, "Accept", "X-Arc-Loaded")
 		}
 	}
 }

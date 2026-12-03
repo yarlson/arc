@@ -80,6 +80,21 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		// Inherit values (such as trace spans from Hooks.OnLoader) from the caller ctx,
+		// which is derived from s.ctx and therefore cancels when the request/stream ends.
+		asyncCtx := ctx
+		var finish func(error)
+		if s.app != nil && s.app.hooks.OnDefer != nil {
+			var nextCtx context.Context
+			nextCtx, finish = s.app.hooks.OnDefer(asyncCtx, DeferEvent{
+				RouteID: route,
+				ID:      id,
+				Path:    s.path,
+			})
+			if nextCtx != nil {
+				asyncCtx = nextCtx
+			}
+		}
 		var (
 			val T
 			err error
@@ -89,8 +104,11 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 				if r := recover(); r != nil {
 					err = &panicError{value: r, stack: debug.Stack()}
 				}
+				if finish != nil {
+					finish(err)
+				}
 			}()
-			val, err = fn(s.ctx)
+			val, err = fn(asyncCtx)
 		}()
 
 		frame := deferFrame{Kind: "defer", ID: id, OK: err == nil}

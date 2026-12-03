@@ -126,3 +126,15 @@ An **arc** button appears in the bottom-left corner. It opens a panel with four 
 | head | the resolved title, description, canonical URL, and Open Graph tags, a share-card preview, and warnings such as a relative `ogImage` |
 
 Source locations open in your editor through Vite's `/__open-in-editor` endpoint. The panel renders in a Shadow DOM, so your CSS does not affect it.
+
+## Testing Loaders and NDJSON Streams (`arctest`)
+
+Use the stdlib-only `github.com/yarlson/arc/arctest` package to unit-test loaders that call `arc.Async`, `arc.SetCookie`, or `arc.SetCacheControl`, and to assert on NDJSON responses from `httptest.ResponseRecorder`:
+
+```go
+req := httptest.NewRequest("GET", "/projects/42/tasks", nil)
+req.SetPathValue("id", "42")
+res := arctest.RunLoader(t, loadTasks, req)
+
+stream := arctest.DecodeNDJSON(t, rec.Body)
+```

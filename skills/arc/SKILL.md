@@ -59,7 +59,11 @@ func main() {
 ```
 
 * **Streaming slow fields:** Put `arc.Defer[T]` on your loader struct and populate it with `arc.Async(ctx, func(ctx context.Context) (T, error) { ... })`. Typegen emits `Promise<T>`.
-* **Typed actions & errors:** Return `arc.ActionError("message")` for user-facing `422` validation errors. Return normal Go errors for `500` internal failures (sanitized automatically).
+* **Headers, cookies, and caching:** Use `arc.SetHeader`, `arc.AddHeader`, `arc.SetCookie`, and `arc.SetCacheControl` (or static `arc.Cache(...)`). Policies merge from root to leaf, `Set-Cookie` forces `private`, and `Vary: Accept, X-Arc-Loaded` is added automatically. Action cookies propagate into same-round-trip revalidation.
+* **Status errors & 404s:** Return `arc.NotFound("...")`, `arc.Forbidden("...")`, or `arc.Error(status, msg)` from loaders to render route error boundaries while keeping parent layouts mounted. Register an unmatched-route catch-all with `arc.NotFoundPage(app, "notFound", ...)` (and register home as `"/{$}"`).
+* **Route & action middleware:** Attach standard `func(http.Handler) http.Handler` middleware with `arc.Use(...)` on layouts/pages (runs root-to-leaf before parallel loaders start, and converts NDJSON redirects automatically), `arc.WithActionMiddleware(...)`, and `arc.ActionUse(...)`.
+* **Typed actions, uploads & field errors:** Return `arc.ActionError("message")` or `arc.ActionFieldErrors("message", fields)` for `422` validation errors. Use `*multipart.FileHeader` / `[]*multipart.FileHeader` in action inputs for multipart uploads (`File | null` / `File[]` in typegen). Return normal Go errors for `500` internal failures (sanitized automatically).
+* **Observability & testing:** Wire tracing/metrics via `arc.WithHooks(arc.Hooks{OnLoader, OnAction, OnDefer})` and unit-test loaders/NDJSON streams with `github.com/yarlson/arc/arctest`.
 * **Redirects:** Return `arc.Redirect("/relative-path", http.StatusFound)` from loaders or `http.StatusSeeOther` from actions. External URLs are rejected.
 * **Typegen flag:** `app.Run` supports `-typegen <path>`. Without `Run`, call `app.WriteTypesFile(path)` for that flag yourself.
 
@@ -111,8 +115,8 @@ createRoot(document.getElementById("root")!).render(<ArcProvider routes={routes}
 1. **No JS on the backend:** Never add a Node/Bun sidecar or embedded JS engine (`goja`, V8) for `arc` apps. Go renders dynamic `<head>` SEO/OpenGraph tags; React mounts `#root` via `createRoot` from inline `window.__ARC_INIT__`.
 2. **Always commit `web/dist/.gitkeep`** (unignored in `.gitignore`) so `//go:embed all:web/dist` compiles before `vite build` runs.
 3. **Re-run `-typegen` after changing Go structs** (or let `arc dev` or `arcVite` run it on `.go` saves). Check it in CI with `go tool arc typegen -check`.
-4. **Use `<Form action="name">` for HTML forms** (submits `application/x-www-form-urlencoded` so checkboxes/numbers coerce identically with or without JS) and `useAction("name")` for JSON RPC calls.
-5. **Read parent layout data with `useLoaderData("routeID")`** ; the route must be in the active chain. Every route ID that Go registers needs a component in `defineRoutes`.
+4. **Use `<Form action="name">` for HTML forms** (submits `application/x-www-form-urlencoded`, or `multipart/form-data` automatically when `encType="multipart/form-data"` or file inputs are present; read `{ pending, error, fieldErrors }` inside children with `useFormState()`), and `useAction("name")` for JSON or programmatic `FormData` calls. Use `usePendingActions()` and React 19 `useOptimistic` for optimistic UI.
+5. **Read parent layout data with `useLoaderData("routeID")`** ; the route must be in the active chain. Every route ID that Go registers needs a component in `defineRoutes` (plain component or `{ component, error }` for route error boundaries). Use `<Link prefetch="intent" | "render">` or `usePrefetch()` for route prefetching, and `useNavigation().pendingUrl` for pending link states.
 
 ## Verification
 
