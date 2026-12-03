@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -187,14 +188,58 @@ type matchPayload struct {
 }
 
 type chainResult struct {
-	matches  []matchPayload
-	chainIDs []string
-	head     Head
-	params   map[string]string
-	timingMS map[string]float64
+	matches    []matchPayload
+	chainIDs   []string
+	layoutKeys map[string]string
+	head       Head
+	params     map[string]string
+	timingMS   map[string]float64
 	// heads holds the metadata of each executed route that has arc.Meta.
 	heads    map[string]Head
 	response *responseBag
+}
+
+type loadedEntry struct {
+	hasKey bool
+	key    string
+}
+
+// layoutInstanceKey builds a deterministic parameter key for chain[idx] from
+// all wildcards declared in chain[0..idx]. Parameterless layouts have key "".
+func layoutInstanceKey(r *http.Request, chain []*Route, idx int) string {
+	var seen map[string]bool
+	var parts []string
+	for i := 0; i <= idx; i++ {
+		for segment := range strings.SplitSeq(chain[i].Pattern, "/") {
+			name, ok := pathWildcard(segment)
+			if !ok {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[string]bool)
+			}
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			parts = append(parts, url.QueryEscape(name)+"="+url.QueryEscape(r.PathValue(name)))
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+func shouldSkipLayout(node *Route, key string, loaded map[string]loadedEntry) bool {
+	if !node.IsLayout || len(loaded) == 0 {
+		return false
+	}
+	entry, ok := loaded[node.ID]
+	if !ok {
+		return false
+	}
+	if !entry.hasKey {
+		return true
+	}
+	return entry.key == key
 }
 
 // loaderError names the route whose loader failed, for logs and dev diagnostics.
@@ -213,20 +258,27 @@ type panicError struct {
 
 func (e *panicError) Error() string { return fmt.Sprintf("panic: %v", e.value) }
 
-func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[string]bool) (chainResult, error) {
+func runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry) (chainResult, error) {
 	chain := leaf.chain()
 	results := make([]matchPayload, len(chain))
 	errs := make([]error, len(chain))
 	durations := make([]time.Duration, len(chain))
 	bags := make([]*responseBag, len(chain))
 	chainIDs := make([]string, len(chain))
+	layoutKeys := make(map[string]string)
+	skipped := make([]bool, len(chain))
 	for i, node := range chain {
 		chainIDs[i] = node.ID
+		if node.IsLayout {
+			key := layoutInstanceKey(r, chain, i)
+			layoutKeys[node.ID] = key
+			skipped[i] = shouldSkipLayout(node, key, loaded)
+		}
 	}
 
 	var wg sync.WaitGroup
 	for i, node := range chain {
-		if node.IsLayout && skipIDs[node.ID] {
+		if skipped[i] {
 			continue
 		}
 		bag := newResponseBag()
@@ -254,11 +306,12 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 
 	buildPartial := func(limit int, includeLimitBag bool) chainResult {
 		res := chainResult{
-			matches:  make([]matchPayload, 0, limit),
-			chainIDs: chainIDs,
-			params:   pathParams(r, leaf.Pattern),
-			timingMS: make(map[string]float64, limit),
-			heads:    make(map[string]Head),
+			matches:    make([]matchPayload, 0, limit),
+			chainIDs:   chainIDs,
+			layoutKeys: layoutKeys,
+			params:     pathParams(r, leaf.Pattern),
+			timingMS:   make(map[string]float64, limit),
+			heads:      make(map[string]Head),
 		}
 		bagLimit := limit
 		if includeLimitBag && limit < len(bags) {
@@ -266,10 +319,10 @@ func runChain(ctx context.Context, r *http.Request, leaf *Route, skipIDs map[str
 		}
 		res.response = mergeResponseBags(bags[:bagLimit])
 		for i := 0; i < limit; i++ {
-			node := chain[i]
-			if node.IsLayout && skipIDs[node.ID] {
+			if skipped[i] {
 				continue
 			}
+			node := chain[i]
 			res.matches = append(res.matches, results[i])
 			res.timingMS[node.ID] = float64(durations[i].Microseconds()) / 1000
 			if node.meta != nil {

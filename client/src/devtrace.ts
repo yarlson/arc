@@ -1,6 +1,6 @@
 import type { DeferFrame } from "./defer.js";
 
-export type DevRequestKind = "document" | "navigation" | "revalidate" | "action";
+export type DevRequestKind = "document" | "navigation" | "revalidate" | "action" | "prefetch";
 
 /** One server round trip as recorded for the dev tools. Times are performance.now() milliseconds. */
 export interface DevRequest {

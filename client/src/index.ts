@@ -13,6 +13,7 @@ export {
   useNavigation,
   useParams,
   usePendingActions,
+  usePrefetch,
 } from "./router.js";
 export type {
   ActionMap,
@@ -26,6 +27,7 @@ export type {
   InitPayload,
   LinkProps,
   PendingAction,
+  PrefetchMode,
   RouteConfig,
   RouteEntry,
   RouteErrorProps,

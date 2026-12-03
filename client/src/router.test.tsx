@@ -32,6 +32,7 @@ import {
   useNavigation,
   useParams,
   usePendingActions,
+  usePrefetch,
 } from "./index";
 import { createTypedHooks } from "./index";
 import { devTrace } from "./devtrace";
@@ -1554,5 +1555,257 @@ describe("Phase 2 multipart forms, field errors, and transitions", () => {
     expect(app.text("pending-actions")).toBe("");
 
     await app.unmount();
+  });
+});
+
+describe("Phase 3 layout reuse, prefetching, and pendingUrl", () => {
+  test("sends intermediate layout keys in X-Arc-Loaded and exposes pendingUrl during navigation", async () => {
+    let release!: () => void;
+    const seenHeaders: Record<string, string>[] = [];
+
+    function Root() {
+      const { navigating, pendingUrl } = useNavigation();
+      return (
+        <div>
+          <span data-testid="navigating">{String(navigating)}</span>
+          <span data-testid="pending-url">{pendingUrl ?? ""}</span>
+          <Link data-testid="go-settings" to="/projects/42/settings">Settings</Link>
+          <Outlet />
+        </div>
+      );
+    }
+    function ProjectLayout() {
+      const data = useLoaderData<{ id: string }>();
+      const [expanded, setExpanded] = useState(false);
+      return (
+        <div>
+          <span data-testid="proj">{data.id}</span>
+          <button data-testid="expand" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? "expanded" : "collapsed"}
+          </button>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return ndjson({
+        kind: "init",
+        url: "/projects/42/settings",
+        chain: ["root", "project", "settings"],
+        layoutKeys: { root: "", project: "id=42" },
+        matches: [{ id: "settings", data: { region: "us-east-1" } }],
+      });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: Root,
+          project: ProjectLayout,
+          tasks: () => <span data-testid="view">tasks</span>,
+          settings: () => <span data-testid="view">settings</span>,
+        })}
+        initialPayload={{
+          url: "/projects/42/tasks",
+          chain: ["root", "project", "tasks"],
+          layoutKeys: { root: "", project: "id=42" },
+          matches: [
+            { id: "root", data: {} },
+            { id: "project", data: { id: "42" } },
+            { id: "tasks", data: {} },
+          ],
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    await app.click("expand");
+    expect(app.text("expand")).toBe("expanded");
+
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="go-settings"]') as HTMLElement).click();
+    });
+    expect(app.text("navigating")).toBe("true");
+    expect(app.text("pending-url")).toBe("/projects/42/settings");
+    expect(seenHeaders[0]["X-Arc-Loaded"]).toBe("root,project:id=42");
+
+    await act(async () => {
+      release();
+    });
+    await flush();
+    expect(app.text("navigating")).toBe("false");
+    expect(app.text("pending-url")).toBe("");
+    expect(app.text("view")).toBe("settings");
+    expect(app.text("expand")).toBe("expanded");
+    await app.unmount();
+  });
+
+  test("prefetch deduplicates in-flight requests, resolves prefetched defers, invalidates on actions, and ignores cross-origin/hash links", async () => {
+    const calls: { url: string; headers: Record<string, string> }[] = [];
+    let releaseSecond!: () => void;
+    let version = 0;
+
+    function DeferredCount({ promise }: { promise: Promise<number> }) {
+      return <span data-testid="count">{use(promise)}</span>;
+    }
+
+    function Page() {
+      const prefetch = usePrefetch();
+      const mutate = useAction("items.mutate");
+      const data = useLoaderData<{ label: string; count?: Promise<number> }>();
+      return (
+        <div>
+          <span data-testid="label">{data.label}</span>
+          {data.count && (
+            <Suspense fallback={<span data-testid="count">loading</span>}>
+              <DeferredCount promise={data.count} />
+            </Suspense>
+          )}
+          <Link data-testid="to-a" to="/a" prefetch="intent">A</Link>
+          <Link data-testid="to-b" to="/b">B</Link>
+          <button data-testid="pf-b" onClick={() => prefetch("/b")}>PF B</button>
+          <button data-testid="pf-bad" onClick={() => { prefetch("https://evil.example/x"); prefetch("//evil.example/x"); prefetch("#local"); }}>PF Bad</button>
+          <button data-testid="mutate" onClick={() => void mutate.submit({})}>Mutate</button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ url, headers });
+      if (url === "/_arc/action/items.mutate") {
+        return ndjson({ kind: "action", ok: true });
+      }
+      if (url === "/b") {
+        await new Promise<void>((resolve) => {
+          releaseSecond = resolve;
+        });
+      }
+      version++;
+      return ndjson(
+        {
+          kind: "init",
+          url,
+          chain: ["page"],
+          matches: [{ id: "page", data: { label: `${url}#v${version}`, count: { $defer: 1 } } }],
+        },
+        { kind: "defer", id: 1, ok: true, value: version * 10 }
+      );
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/start", chain: ["page"], matches: [{ id: "page", data: { label: "start" } }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Cross-origin and hash-only URLs are never prefetched
+    await app.click("pf-bad");
+    expect(calls.length).toBe(0);
+
+    // 2. <Link prefetch="intent"> prefetches after 60ms hover and click consumes cache (1 fetch total)
+    await act(async () => {
+      app.rootEl
+        .querySelector('[data-testid="to-a"]')!
+        .dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe("/a");
+    expect(calls[0].headers["X-Arc-Prefetch"]).toBe("1");
+
+    await app.click("to-a");
+    expect(calls.length).toBe(1);
+    expect(app.text("label")).toBe("/a#v1");
+    expect(app.text("count")).toBe("10");
+
+    // 3. Clicking while prefetch is still in-flight attaches without issuing a 2nd request
+    await app.click("pf-b");
+    expect(calls.length).toBe(2);
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="to-b"]') as HTMLElement).click();
+    });
+    expect(calls.length).toBe(2);
+    await act(async () => {
+      releaseSecond();
+    });
+    await flush();
+    expect(app.text("label")).toBe("/b#v2");
+    expect(app.text("count")).toBe("20");
+
+    // 4. Prefetch /a again, then run an action -> prefetch cache is invalidated so click fetches fresh!
+    await act(async () => {
+      app.rootEl
+        .querySelector('[data-testid="to-a"]')!
+        .dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(calls.length).toBe(3); // prefetch /a
+    await app.click("mutate"); // action invalidates cache
+    expect(calls.length).toBe(4);
+    await app.click("to-a"); // must fetch fresh, not stale prefetched /a
+    expect(calls.length).toBe(5);
+    expect(app.text("label")).toBe("/a#v4");
+
+    await app.unmount();
+  });
+
+  test("Link prefetch='render' uses IntersectionObserver and respects saveData", async () => {
+    const fetched: string[] = [];
+    let callback: ((entries: { isIntersecting: boolean }[]) => void) | null = null;
+    class FakeObserver {
+      constructor(cb: (entries: { isIntersecting: boolean }[]) => void) {
+        callback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    const origIO = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+    Object.assign(globalThis, { IntersectionObserver: FakeObserver });
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      fetched.push(String(input));
+      return ndjson({ kind: "init", url: String(input), chain: ["page"], matches: [{ id: "page", data: {} }] });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: () => <Link to="/visible" prefetch="render">Visible</Link> })}
+        initialPayload={{ url: "/", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await act(async () => {
+      callback?.([{ isIntersecting: true }]);
+    });
+    expect(fetched).toEqual(["/visible"]);
+    await app.unmount();
+
+    // Now test saveData=true prevents automatic render prefetch
+    fetched.length = 0;
+    callback = null;
+    const origConn = (navigator as Navigator & { connection?: unknown }).connection;
+    Object.defineProperty(navigator, "connection", { value: { saveData: true }, configurable: true });
+    const app2 = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: () => <Link to="/saved" prefetch="render">Saved</Link> })}
+        initialPayload={{ url: "/", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+    expect(callback).toBeNull();
+    expect(fetched).toEqual([]);
+    await app2.unmount();
+
+    Object.defineProperty(navigator, "connection", { value: origConn, configurable: true });
+    Object.assign(globalThis, { IntersectionObserver: origIO });
   });
 });

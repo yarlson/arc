@@ -250,3 +250,71 @@ func TestLoaderRejectsOpenRedirectAndNeverSkipsLeafRoute(t *testing.T) {
 		t.Fatalf("leaf route was skipped unexpectedly: %s", leafRec.Body.String())
 	}
 }
+
+func TestParamAwareIntermediateLayoutReuse(t *testing.T) {
+	var rootRuns, projRuns, tasksRuns, settingsRuns atomic.Int32
+	app := arc.New()
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+		rootRuns.Add(1)
+		return rootData{User: "Yaroslav"}, nil
+	})
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+		projRuns.Add(1)
+		return projectData{ProjectID: r.PathValue("id")}, nil
+	}, arc.Parent(root))
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+		tasksRuns.Add(1)
+		return map[string]string{"view": "tasks", "id": r.PathValue("id")}, nil
+	}, arc.Parent(proj))
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, r *http.Request) (settingsData, error) {
+		settingsRuns.Add(1)
+		return settingsData{Region: "eu-central-1"}, nil
+	}, arc.Parent(proj))
+
+	// 1. Initial load emits layoutKeys: {"root":"","project":"id=42"}
+	req1 := httptest.NewRequest("GET", "http://example.com/projects/42/tasks", nil)
+	req1.Header.Set("Accept", "application/x-ndjson")
+	rec1 := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec1, req1)
+
+	var frame1 struct {
+		LayoutKeys map[string]string `json:"layoutKeys"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rec1.Body.String())), &frame1); err != nil {
+		t.Fatalf("invalid init frame: %v", err)
+	}
+	if frame1.LayoutKeys["root"] != "" || frame1.LayoutKeys["project"] != "id=42" {
+		t.Fatalf("unexpected layoutKeys: %+v", frame1.LayoutKeys)
+	}
+
+	// 2. Navigate /projects/42/tasks -> /projects/42/settings with matching key: BOTH root and project skipped!
+	rootRuns.Store(0)
+	projRuns.Store(0)
+	req2 := httptest.NewRequest("GET", "http://example.com/projects/42/settings", nil)
+	req2.Header.Set("Accept", "application/x-ndjson")
+	req2.Header.Set("X-Arc-Loaded", "root,project:id=42")
+	rec2 := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec2, req2)
+	if rootRuns.Load() != 0 || projRuns.Load() != 0 || settingsRuns.Load() != 1 {
+		t.Fatalf("same project param should skip root & project: root=%d proj=%d settings=%d",
+			rootRuns.Load(), projRuns.Load(), settingsRuns.Load())
+	}
+
+	// 3. Navigate /projects/42/settings -> /projects/99/tasks with old key: root skipped, project RELOADED!
+	rootRuns.Store(0)
+	projRuns.Store(0)
+	tasksRuns.Store(0)
+	req3 := httptest.NewRequest("GET", "http://example.com/projects/99/tasks", nil)
+	req3.Header.Set("Accept", "application/x-ndjson")
+	req3.Header.Set("X-Arc-Loaded", "root,project:id=42")
+	rec3 := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec3, req3)
+	if rootRuns.Load() != 0 || projRuns.Load() != 1 || tasksRuns.Load() != 1 {
+		t.Fatalf("changed project param must reload project: root=%d proj=%d tasks=%d",
+			rootRuns.Load(), projRuns.Load(), tasksRuns.Load())
+	}
+	if !strings.Contains(rec3.Body.String(), `"project":"id=99"`) {
+		t.Fatalf("expected updated layoutKeys for id=99: %s", rec3.Body.String())
+	}
+}

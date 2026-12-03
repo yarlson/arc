@@ -379,29 +379,34 @@ func wantsNDJSON(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept"), "application/x-ndjson")
 }
 
-func parseLoadedHeader(raw string) map[string]bool {
-	skip := make(map[string]bool)
-	for id := range strings.SplitSeq(raw, ",") {
+func parseLoadedHeader(raw string) map[string]loadedEntry {
+	loaded := make(map[string]loadedEntry)
+	for token := range strings.SplitSeq(raw, ",") {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			continue
+		}
+		id, key, hasColon := strings.Cut(token, ":")
 		id = strings.TrimSpace(id)
 		if id != "" {
-			skip[id] = true
+			loaded[id] = loadedEntry{hasKey: hasColon, key: key}
 		}
 	}
-	return skip
+	return loaded
 }
 
 func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *Route, status int) {
 	start := time.Now()
 	isNDJSON := wantsNDJSON(r)
-	var skip map[string]bool
+	var loaded map[string]loadedEntry
 	if isNDJSON {
-		skip = parseLoadedHeader(r.Header.Get("X-Arc-Loaded"))
+		loaded = parseLoadedHeader(r.Header.Get("X-Arc-Loaded"))
 	}
 
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := runChain(sctx, r, leaf, skip)
+	res, err := runChain(sctx, r, leaf, loaded)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {
@@ -526,6 +531,9 @@ func (a *App) initPayload(r *http.Request, res chainResult, frame bool, routeErr
 		// Per-route metadata lets the client update <head> on soft navigation,
 		// including fields from layouts that the request did not reload.
 		"heads": headPayloads(res.heads),
+	}
+	if len(res.layoutKeys) > 0 {
+		p["layoutKeys"] = res.layoutKeys
 	}
 	if frame {
 		p["kind"] = "init"

@@ -38,6 +38,8 @@ export interface InitPayload {
   chain: string[];
   matches: RouteMatch[];
   params?: Record<string, string>;
+  /** Deterministic instance keys for layout routes in `chain`. */
+  layoutKeys?: Record<string, string>;
   /** Metadata of each route in this payload that has arc.Meta. */
   heads?: Record<string, ArcHead>;
   title?: string;
@@ -135,7 +137,9 @@ interface RouterState {
   chain: string[];
   dataByID: Record<string, unknown>;
   params: Record<string, string>;
+  layoutKeys: Record<string, string>;
   navigating: boolean;
+  pendingUrl: string | null;
   error: ArcError | null;
   /** The last `arc dev` build failure; cleared by the next successful rebuild. */
   buildError: string | null;
@@ -171,12 +175,55 @@ interface NavigateOptions {
   replace?: boolean;
 }
 
+export type PrefetchMode = "none" | "intent" | "render";
+
+interface PrefetchCallbacks {
+  onInit: (init: InitPayload, store: DeferStore) => void;
+  onRedirect: (location: string) => void;
+  onError: (err: ArcError, payload: InitPayload | undefined, store: DeferStore) => void;
+  onDefer: (frame: DeferFrame, store: DeferStore) => void;
+}
+
+interface PrefetchEntry {
+  url: string;
+  loadedHeader: string;
+  store: DeferStore;
+  init?: InitPayload;
+  redirect?: string;
+  error?: ArcError;
+  errorPayload?: InitPayload;
+  fetchedAt: number;
+  done: Promise<void>;
+  abort: AbortController;
+  attached: boolean;
+  callbacks?: PrefetchCallbacks;
+}
+
+const PREFETCH_MAX_ENTRIES = 16;
+const PREFETCH_TTL_MS = 30_000;
+const PREFETCH_INTENT_DELAY_MS = 60;
+
+function canPrefetchPath(to: string, currentUrl: string): string | null {
+  if (!to || !to.startsWith("/") || to.startsWith("//")) return null;
+  const hashIndex = to.indexOf("#");
+  const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
+  if (!path || path === currentUrl) return null;
+  return path;
+}
+
+function isSaveDataEnabled(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  return conn?.saveData === true;
+}
+
 interface RouterContextValue {
   routes: RouteMap;
   errorFallback?: React.ComponentType<RouteErrorProps>;
   state: RouterState;
   depth: number;
   navigate: (to: string, opts?: NavigateOptions) => Promise<void>;
+  prefetch: (to: string) => void;
   revalidate: () => Promise<void>;
   submitAction: <Out = unknown>(name: string, payload: unknown) => Promise<ActionResult<Out>>;
   subscribePendingActions: (listener: () => void) => () => void;
@@ -216,7 +263,7 @@ export interface DevTrace {
   defer(frame: DeferFrame, at?: number): void;
 }
 
-export type DevTraceKind = "document" | "navigation" | "revalidate" | "action";
+export type DevTraceKind = "document" | "navigation" | "revalidate" | "action" | "prefetch";
 
 /**
  * What `@yarlson/arc/devtools` registers when it loads. ArcProvider uses it
@@ -341,7 +388,9 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
     chain: init.chain,
     dataByID,
     params: init.params ?? {},
+    layoutKeys: init.layoutKeys ?? {},
     navigating: false,
+    pendingUrl: null,
     error: init.error ?? null,
     buildError: null,
     dev: init.dev,
@@ -365,10 +414,21 @@ function deferError(frame: DeferFrame): ArcError | null {
 
 type HistoryUpdate = "push" | "replace" | "none";
 
-function commonParentSegments(chain: string[]): string[] {
-  // Only reuse the root layout automatically; parameterized intermediate layouts
-  // always reload on navigation to avoid serving stale data when params change.
-  return chain.length > 1 ? [chain[0]] : [];
+function buildLoadedHeader(chain: string[], layoutKeys: Record<string, string>): string {
+  if (chain.length <= 1) return "";
+  if (Object.keys(layoutKeys).length === 0) {
+    // Legacy payloads without layoutKeys only reuse the root layout automatically.
+    return chain[0];
+  }
+  const tokens: string[] = [];
+  for (let i = 0; i < chain.length - 1; i++) {
+    const id = chain[i];
+    if (id in layoutKeys) {
+      const k = layoutKeys[id];
+      tokens.push(k ? `${id}:${k}` : id);
+    }
+  }
+  return tokens.join(",");
 }
 
 function isNDJSONResponse(res: Response): boolean {
@@ -532,7 +592,7 @@ export function ArcProvider({
   devToolsRef.current = devTools;
 
   const setError = useCallback((error: ArcError | null) => {
-    setState((prev) => ({ ...prev, error, navigating: false }));
+    setState((prev) => ({ ...prev, error, navigating: false, pendingUrl: null }));
   }, []);
 
   const dismissErrors = useCallback(() => {
@@ -602,6 +662,15 @@ export function ArcProvider({
     };
   }, [pushDefer]);
 
+  const prefetchCacheRef = useRef<Map<string, PrefetchEntry>>(new Map());
+  const clearPrefetchCache = useCallback(() => {
+    for (const entry of prefetchCacheRef.current.values()) {
+      if (!entry.attached) entry.abort.abort();
+    }
+    prefetchCacheRef.current.clear();
+  }, []);
+  useEffect(() => clearPrefetchCache, [clearPrefetchCache]);
+
   const applyInitFrame = useCallback(
     (
       frame: InitPayload,
@@ -635,7 +704,9 @@ export function ArcProvider({
             chain: frame.chain,
             dataByID: nextData,
             params: frame.params ?? {},
+            layoutKeys: frame.layoutKeys ?? {},
             navigating: false,
+            pendingUrl: null,
             error: routeError,
             buildError: prev.buildError,
             dev: frame.dev ?? prev.dev,
@@ -648,6 +719,125 @@ export function ArcProvider({
     []
   );
 
+  const prefetch = useCallback(
+    (to: string) => {
+      const path = canPrefetchPath(to, stateRef.current.url);
+      if (!path) return;
+      const loadedHeader = buildLoadedHeader(stateRef.current.chain, stateRef.current.layoutKeys);
+      const cache = prefetchCacheRef.current;
+      const existing = cache.get(path);
+      if (
+        existing &&
+        existing.loadedHeader === loadedHeader &&
+        Date.now() - existing.fetchedAt < PREFETCH_TTL_MS
+      ) {
+        return;
+      }
+      if (existing) {
+        if (!existing.attached) existing.abort.abort();
+        cache.delete(path);
+      }
+      if (cache.size >= PREFETCH_MAX_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldest = cache.get(oldestKey);
+          if (oldest && !oldest.attached) oldest.abort.abort();
+          cache.delete(oldestKey);
+        }
+      }
+
+      const controller = new AbortController();
+      const store = new DeferStore();
+      const headers: Record<string, string> = {
+        Accept: "application/x-ndjson",
+        "X-Arc-Prefetch": "1",
+      };
+      if (loadedHeader) {
+        headers["X-Arc-Loaded"] = loadedHeader;
+      }
+      const req = trace("prefetch", path);
+
+      const entry: PrefetchEntry = {
+        url: path,
+        loadedHeader,
+        store,
+        fetchedAt: Date.now(),
+        done: Promise.resolve(),
+        abort: controller,
+        attached: false,
+      };
+      cache.set(path, entry);
+
+      entry.done = (async () => {
+        try {
+          const res = await fetchFn(path, { headers, signal: controller.signal });
+          if (controller.signal.aborted) return;
+          req?.update({ status: res.status });
+          if (!isNDJSONResponse(res)) {
+            const error = await responseError(res);
+            req?.update({ end: performance.now(), error: error.message });
+            if (entry.callbacks) {
+              entry.callbacks.onError(error, undefined, store);
+            } else {
+              cache.delete(path);
+            }
+            return;
+          }
+          await readNDJSON(res, (frame) => {
+            if (controller.signal.aborted) return;
+            if (frame.kind === "redirect" && typeof frame.location === "string") {
+              entry.redirect = frame.location;
+              req?.update({ end: performance.now(), result: { redirect: frame.location } });
+              entry.callbacks?.onRedirect(frame.location);
+              return;
+            }
+            if (frame.kind === "error") {
+              const error = frameError(frame, res.status);
+              const payload =
+                Array.isArray(frame.chain) && typeof frame.url === "string"
+                  ? (frame as unknown as InitPayload)
+                  : undefined;
+              entry.error = error;
+              entry.errorPayload = payload;
+              req?.update({ end: performance.now(), error: error.message });
+              entry.callbacks?.onError(error, payload, store);
+              return;
+            }
+            if (frame.kind === "init") {
+              const init = frame as unknown as InitPayload;
+              entry.init = init;
+              req?.update({ end: performance.now(), loaders: init.dev?.timingMs });
+              entry.callbacks?.onInit(init, store);
+              return;
+            }
+            if (frame.kind === "defer") {
+              const deferFrame = frame as unknown as DeferFrame;
+              if (entry.callbacks) {
+                entry.callbacks.onDefer(deferFrame, store);
+              } else {
+                store.push(deferFrame);
+                req?.defer(deferFrame);
+              }
+            }
+          });
+        } catch (err: unknown) {
+          if ((err as { name?: string })?.name === "AbortError") {
+            if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
+            return;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          req?.update({ end: performance.now(), error: message });
+          if (entry.callbacks) {
+            entry.callbacks.onError({ message }, undefined, store);
+          } else {
+            cache.delete(path);
+          }
+        }
+      })();
+    },
+    [fetchFn, trace]
+  );
+
   const navigate = useCallback(
     async (
       to: string,
@@ -657,24 +847,103 @@ export function ArcProvider({
       const controller = new AbortController();
       navAbortRef.current = controller;
 
-      setState((prev) => ({ ...prev, navigating: true }));
+      setState((prev) => ({
+        ...prev,
+        navigating: true,
+        pendingUrl: opts?.revalidate ? null : to,
+      }));
 
       const headers: Record<string, string> = {
         Accept: "application/x-ndjson",
       };
-      const loaded = opts?.revalidate ? [] : commonParentSegments(stateRef.current.chain);
-      if (loaded.length > 0) {
-        headers["X-Arc-Loaded"] = loaded.join(",");
+      const loadedHeader = opts?.revalidate
+        ? ""
+        : buildLoadedHeader(stateRef.current.chain, stateRef.current.layoutKeys);
+      if (loadedHeader) {
+        headers["X-Arc-Loaded"] = loadedHeader;
       }
-      const req = trace(opts?.revalidate ? "revalidate" : "navigation", to);
-      const markAborted = () => {
-        if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
-      };
       const hashIndex = to.indexOf("#");
       const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
       const hash = hashIndex === -1 ? "" : to.slice(hashIndex);
       const history: HistoryUpdate =
         opts?.fromPopState || opts?.revalidate ? "none" : opts?.replace ? "replace" : "push";
+
+      // Check bounded prefetch cache (supports both completed and in-flight prefetches).
+      if (!opts?.revalidate) {
+        const cached = prefetchCacheRef.current.get(path);
+        if (
+          cached &&
+          cached.loadedHeader === loadedHeader &&
+          Date.now() - cached.fetchedAt < PREFETCH_TTL_MS
+        ) {
+          prefetchCacheRef.current.delete(path);
+          cached.attached = true;
+          const onAbort = () => cached.abort.abort();
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            if (cached.redirect) {
+              void navigate(cached.redirect, { replace: true });
+              return;
+            }
+            if (cached.error) {
+              if (cached.errorPayload) {
+                applyInitFrame(cached.errorPayload, cached.store, history, hash, cached.error);
+              } else {
+                setError(cached.error);
+              }
+              cached.callbacks = {
+                onInit: () => {},
+                onRedirect: () => {},
+                onError: () => {},
+                onDefer: (f, s) => {
+                  if (!controller.signal.aborted) pushDefer(s, null, f);
+                },
+              };
+              await cached.done;
+              return;
+            }
+            if (cached.init) {
+              applyInitFrame(cached.init, cached.store, history, hash);
+              cached.callbacks = {
+                onInit: () => {},
+                onRedirect: () => {},
+                onError: () => {},
+                onDefer: (f, s) => {
+                  if (!controller.signal.aborted) pushDefer(s, null, f);
+                },
+              };
+              await cached.done;
+              return;
+            }
+            // Still in flight: attach callbacks to stream without a second HTTP request.
+            cached.callbacks = {
+              onInit: (init, s) => {
+                if (!controller.signal.aborted) applyInitFrame(init, s, history, hash);
+              },
+              onRedirect: (loc) => {
+                if (!controller.signal.aborted) void navigate(loc, { replace: true });
+              },
+              onError: (error, payload, s) => {
+                if (controller.signal.aborted) return;
+                if (payload) applyInitFrame(payload, s, history, hash, error);
+                else setError(error);
+              },
+              onDefer: (f, s) => {
+                if (!controller.signal.aborted) pushDefer(s, null, f);
+              },
+            };
+            await cached.done;
+            return;
+          } finally {
+            controller.signal.removeEventListener("abort", onAbort);
+          }
+        }
+      }
+
+      const req = trace(opts?.revalidate ? "revalidate" : "navigation", to);
+      const markAborted = () => {
+        if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
+      };
 
       try {
         const res = await fetchFn(path, { headers, signal: controller.signal });
@@ -733,10 +1002,10 @@ export function ArcProvider({
     [applyInitFrame, fetchFn, pushDefer, setError, trace]
   );
 
-  const revalidate = useCallback(
-    () => navigate(stateRef.current.url, { revalidate: true }),
-    [navigate]
-  );
+  const revalidate = useCallback(() => {
+    clearPrefetchCache();
+    return navigate(stateRef.current.url, { revalidate: true });
+  }, [clearPrefetchCache, navigate]);
 
   // Under `arc dev`, reload loader data after each rebuild. A page that missed
   // the reload event (for example while offline) sees a newer generation on
@@ -772,7 +1041,11 @@ export function ArcProvider({
       // needed, but a navigation still pending must not replace the page later.
       if (url === stateRef.current.url) {
         navAbortRef.current?.abort();
-        setState((prev) => (prev.navigating ? { ...prev, navigating: false } : prev));
+        setState((prev) =>
+          prev.navigating || prev.pendingUrl !== null
+            ? { ...prev, navigating: false, pendingUrl: null }
+            : prev
+        );
         return;
       }
       void navigate(url, { fromPopState: true });
@@ -789,6 +1062,7 @@ export function ArcProvider({
       const req = trace("action", name, tracePayload);
 
       const actionID = pendingActionIDRef.current++;
+      clearPrefetchCache();
       notifyPendingActions([...pendingActionsRef.current, { id: actionID, name, payload }]);
 
       const headers: Record<string, string> = {
@@ -888,10 +1162,11 @@ export function ArcProvider({
 
         return actionResult;
       } finally {
+        clearPrefetchCache();
         notifyPendingActions(pendingActionsRef.current.filter((a) => a.id !== actionID));
       }
     },
-    [applyInitFrame, fetchFn, navigate, notifyPendingActions, pushDefer, setError, trace]
+    [applyInitFrame, clearPrefetchCache, fetchFn, navigate, notifyPendingActions, pushDefer, setError, trace]
   );
 
   const rootID = state.chain[0];
@@ -906,6 +1181,7 @@ export function ArcProvider({
     state,
     depth: 0,
     navigate,
+    prefetch,
     revalidate,
     submitAction,
     subscribePendingActions,
@@ -1037,10 +1313,18 @@ export function useNavigation() {
   return {
     url: ctx.state.url,
     navigating: ctx.state.navigating,
+    pendingUrl: ctx.state.pendingUrl,
     error: ctx.state.error,
     navigate: ctx.navigate,
     revalidate: ctx.revalidate,
   };
+}
+
+/** Returns a function that prefetches a same-origin route payload into the bounded prefetch cache. */
+export function usePrefetch(): (to: string) => void {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("usePrefetch must be called inside ArcProvider");
+  return ctx.prefetch;
 }
 
 /** Returns the currently in-flight actions for cross-component optimistic UI. */
@@ -1105,6 +1389,7 @@ export type ArcHref<P extends string> = P | `${P}?${string}` | `${P}#${string}`;
 export type LinkProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & {
   to: string;
   replace?: boolean;
+  prefetch?: PrefetchMode;
 };
 
 export type FormProps<Out = unknown> = Omit<
@@ -1139,6 +1424,9 @@ export function createTypedHooks<
     useParams<K extends keyof TParams & string>(routeID: K): TParams[K] {
       return useParams(routeID) as TParams[K];
     },
+    usePrefetch(): (to: ArcHref<TPath>) => void {
+      return usePrefetch() as (to: ArcHref<TPath>) => void;
+    },
     Link: Link as (props: Omit<LinkProps, "to"> & { to: ArcHref<TPath> }) => React.ReactElement,
     Form: Form as <K extends keyof TActions & string>(
       props: Omit<FormProps<TActions[K]["output"]>, "action"> & { action: K }
@@ -1146,13 +1434,77 @@ export function createTypedHooks<
   };
 }
 
-export function Link({ to, replace, onClick, children, ...rest }: LinkProps) {
+export function Link({
+  to,
+  replace,
+  prefetch = "none",
+  onClick,
+  onMouseEnter,
+  onMouseLeave,
+  onFocus,
+  onBlur,
+  children,
+  ...rest
+}: LinkProps) {
   const ctx = useContext(RouterContext);
+  const anchorRef = useRef<HTMLAnchorElement | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelIntent = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const scheduleIntent = useCallback(() => {
+    if (!ctx || prefetch !== "intent") return;
+    cancelIntent();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      ctx.prefetch(to);
+    }, PREFETCH_INTENT_DELAY_MS);
+  }, [cancelIntent, ctx, prefetch, to]);
+
+  useEffect(() => cancelIntent, [cancelIntent]);
+
+  useEffect(() => {
+    if (!ctx || prefetch !== "render" || isSaveDataEnabled()) return;
+    const el = anchorRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        ctx.prefetch(to);
+        observer.disconnect();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ctx, prefetch, to]);
+
   return (
     <a
+      ref={anchorRef}
       href={to}
       {...rest}
+      onMouseEnter={(e) => {
+        onMouseEnter?.(e);
+        scheduleIntent();
+      }}
+      onMouseLeave={(e) => {
+        onMouseLeave?.(e);
+        cancelIntent();
+      }}
+      onFocus={(e) => {
+        onFocus?.(e);
+        scheduleIntent();
+      }}
+      onBlur={(e) => {
+        onBlur?.(e);
+        cancelIntent();
+      }}
       onClick={(e) => {
+        cancelIntent();
         onClick?.(e);
         if (
           e.defaultPrevented ||
