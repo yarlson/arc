@@ -43,7 +43,7 @@ export function summarizePayload(payload: unknown): unknown {
     const out: Record<string, unknown> = {};
     payload.forEach((v, k) => {
       const item = summarizeValue(v);
-      if (k in out) {
+      if (Object.hasOwn(out, k)) {
         const prev = out[k];
         out[k] = Array.isArray(prev) ? [...prev, item] : [prev, item];
       } else {
@@ -54,13 +54,6 @@ export function summarizePayload(payload: unknown): unknown {
   }
   if (payload instanceof URLSearchParams) {
     return Object.fromEntries(payload);
-  }
-  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(payload as Record<string, unknown>)) {
-      out[k] = Array.isArray(v) ? v.map(summarizeValue) : summarizeValue(v);
-    }
-    return out;
   }
   return summarizeValue(payload);
 }

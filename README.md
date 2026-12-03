@@ -25,8 +25,8 @@ Initial GET /projects/42/tasks
                  └── streams <script>__ARC_PUSH__(...)</script> as Defer[T] goroutines finish
 
 Soft Nav <Link to="/projects/42/settings">
-  Browser ──▶ Go (Accept: application/x-ndjson, X-Arc-Loaded: root)
-                 └── skips root, runs changed loaders, streams NDJSON -> React updates <Outlet />
+  Browser ──▶ Go (Accept: application/x-ndjson, X-Arc-Loaded: root,project:id=42)
+                 └── skips unchanged layouts (root, project), runs settings, streams NDJSON -> React updates <Outlet />
 
 Action <Form action="tasks.create">
   Browser ──▶ Go (POST /_arc/action/tasks.create, CrossOriginProtection)

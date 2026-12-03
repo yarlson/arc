@@ -137,3 +137,85 @@ func TestHooksObserveLoadersActionsAndParentedDefers(t *testing.T) {
 		t.Fatalf("expected UserError in OnAction finish callback, got %v", gotActErr)
 	}
 }
+
+func TestLoaderHookCancelDoesNotAbortAsyncAndReportsPanics(t *testing.T) {
+	gate := make(chan struct{})
+	var (
+		mu             sync.Mutex
+		loaderErrs     []error
+		actionPanicErr error
+	)
+
+	app := arc.New(
+		arc.WithLogger(slog.New(slog.DiscardHandler)),
+		arc.WithHooks(arc.Hooks{
+			OnLoader: func(ctx context.Context, e arc.LoaderEvent) (context.Context, func(error)) {
+				lctx, cancel := context.WithCancel(ctx)
+				lctx = context.WithValue(lctx, spanKey{}, "span:"+e.RouteID)
+				return lctx, func(err error) {
+					cancel()
+					mu.Lock()
+					loaderErrs = append(loaderErrs, err)
+					mu.Unlock()
+				}
+			},
+			OnAction: func(ctx context.Context, e arc.ActionEvent) (context.Context, func(error)) {
+				return ctx, func(err error) {
+					mu.Lock()
+					actionPanicErr = err
+					mu.Unlock()
+				}
+			},
+		}),
+	)
+
+	arc.Page(app, "/async", "async", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+		return map[string]any{
+			"later": arc.Async(ctx, func(ctx context.Context) (string, error) {
+				<-gate
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				span, _ := ctx.Value(spanKey{}).(string)
+				return span, nil
+			}),
+		}, nil
+	})
+	arc.Action(app, "boom", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+		panic("action crash")
+	})
+
+	// Close gate asynchronously after loader returns and OnLoader's cancel() has run.
+	go func() {
+		for {
+			mu.Lock()
+			done := len(loaderErrs) > 0
+			mu.Unlock()
+			if done {
+				close(gate)
+				return
+			}
+		}
+	}()
+
+	req := httptest.NewRequest("GET", "http://example.com/async", nil)
+	req.Header.Set("Accept", "application/x-ndjson")
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `"value":"span:async"`) {
+		t.Fatalf("OnLoader cancel aborted arc.Async or lost span value:\n%s", rec.Body.String())
+	}
+
+	actReq := httptest.NewRequest("POST", "http://example.com/_arc/action/boom", strings.NewReader(`{}`))
+	actReq.Header.Set("Content-Type", "application/json")
+	actReq.Header.Set("Accept", "application/x-ndjson")
+	actReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	app.Handler().ServeHTTP(httptest.NewRecorder(), actReq)
+
+	mu.Lock()
+	gotPanic := actionPanicErr
+	mu.Unlock()
+	if gotPanic == nil || !strings.Contains(gotPanic.Error(), "action crash") {
+		t.Fatalf("expected action panic error in OnAction finish, got %v", gotPanic)
+	}
+}

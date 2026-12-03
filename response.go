@@ -205,6 +205,7 @@ func (b *responseBag) applyCookiesToRequest(req *http.Request) {
 	for _, name := range order {
 		if val, ok := values[name]; ok {
 			req.AddCookie(&http.Cookie{Name: name, Value: val})
+			delete(values, name)
 		}
 	}
 }

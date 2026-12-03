@@ -125,7 +125,9 @@ func (a *App) Handler() http.Handler {
 			if probe.code != 0 {
 				w.WriteHeader(probe.code)
 			}
-			_, _ = w.Write(probe.body.Bytes())
+			if r.Method != http.MethodHead && probe.body.Len() > 0 {
+				_, _ = w.Write(probe.body.Bytes())
+			}
 		})
 	}
 	return a.csrf.Handler(root)
@@ -162,6 +164,19 @@ type ndjsonRedirectWriter struct {
 func (n *ndjsonRedirectWriter) Header() http.Header         { return n.w.Header() }
 func (n *ndjsonRedirectWriter) Unwrap() http.ResponseWriter { return n.w }
 
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
 func (n *ndjsonRedirectWriter) WriteHeader(code int) {
 	if n.passed {
 		n.w.WriteHeader(code)
@@ -171,7 +186,7 @@ func (n *ndjsonRedirectWriter) WriteHeader(code int) {
 		return
 	}
 	n.wroteHeader = true
-	if code >= 300 && code < 400 {
+	if isRedirectStatus(code) {
 		loc := n.w.Header().Get("Location")
 		n.w.Header().Del("Location")
 		n.intercepted = true
@@ -192,10 +207,13 @@ func (n *ndjsonRedirectWriter) WriteHeader(code int) {
 }
 
 func (n *ndjsonRedirectWriter) Write(p []byte) (int, error) {
+	if n.passed {
+		return n.w.Write(p)
+	}
 	if n.intercepted {
 		return len(p), nil
 	}
-	if !n.wroteHeader && !n.passed {
+	if !n.wroteHeader {
 		n.wroteHeader = true
 	}
 	return n.w.Write(p)
@@ -254,7 +272,7 @@ func (rw *revalResponseWriter) finish() {
 	}
 	enc := json.NewEncoder(rw.w)
 	rc := http.NewResponseController(rw.w)
-	if rw.status >= 300 && rw.status < 400 {
+	if isRedirectStatus(rw.status) {
 		if target, ok := sanitizeRelativePath(rw.header.Get("Location")); ok {
 			_ = enc.Encode(map[string]any{
 				"kind":     "redirect",
@@ -289,16 +307,16 @@ func (a *App) pageHandler(rt *Route, status int) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !wantsNDJSON(r) {
-			wrapped := wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				a.servePageWithStatus(w, r, rt, status)
+			wrapped := wrapMiddleware(http.HandlerFunc(func(innerW http.ResponseWriter, r *http.Request) {
+				a.servePageWithStatus(innerW, r, rt, status)
 			}), mw)
 			wrapped.ServeHTTP(w, r)
 			return
 		}
 		nw := &ndjsonRedirectWriter{w: w}
-		wrapped := wrapMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		wrapped := wrapMiddleware(http.HandlerFunc(func(innerW http.ResponseWriter, r *http.Request) {
 			nw.passed = true
-			a.servePageWithStatus(w, r, rt, status)
+			a.servePageWithStatus(innerW, r, rt, status)
 		}), mw)
 		wrapped.ServeHTTP(nw, r)
 	})
@@ -313,9 +331,9 @@ func (a *App) revalHandler(rt *Route) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rw := &revalResponseWriter{w: w, header: make(http.Header)}
-		wrapped := wrapMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		wrapped := wrapMiddleware(http.HandlerFunc(func(innerW http.ResponseWriter, r *http.Request) {
 			rw.passed = true
-			a.serveRevalidatedPage(w, r, rt)
+			a.serveRevalidatedPage(innerW, r, rt)
 		}), mw)
 		wrapped.ServeHTTP(rw, r)
 		rw.finish()
@@ -407,7 +425,7 @@ func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := a.runChain(sctx, r, leaf, loaded)
+	res, err := a.runChain(sctx, r, leaf, loaded, stream)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {
@@ -433,7 +451,11 @@ func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *
 		return
 	}
 	stream.closeWhenDone()
-	res.response.applyPage(w.Header())
+	if status < http.StatusBadRequest {
+		res.response.applyPage(w.Header())
+	} else {
+		res.response.apply(w.Header())
+	}
 
 	if a.devMode() {
 		a.logger.Info("arc: page", "method", r.Method, "path", r.URL.Path, "ndjson", isNDJSON,
@@ -450,7 +472,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := a.runChain(sctx, r, leaf, nil)
+	res, err := a.runChain(sctx, r, leaf, nil, stream)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {
@@ -585,6 +607,9 @@ func streamNDJSONDefers(ctx context.Context, w http.ResponseWriter, rc *http.Res
 			if !ok {
 				return
 			}
+			if !stream.allowFrame(frame) {
+				continue
+			}
 			if err := enc.Encode(frame); err != nil {
 				return
 			}
@@ -637,6 +662,9 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 				_, _ = io.WriteString(w, "</body></html>")
 				_ = rc.Flush()
 				return
+			}
+			if !stream.allowFrame(frame) {
+				continue
 			}
 			chunkJSON, err := safeScriptJSON(frame)
 			if err != nil {

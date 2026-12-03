@@ -186,4 +186,102 @@ func TestNotFoundPageRenders404InsideLayoutWithoutAffectingAssetsOrMethods(t *te
 	if !strings.Contains(ts, "export type ArcPath = `/`;") {
 		t.Fatalf("expected ArcPath to exclude empty NotFoundPage pattern:\n%s", ts)
 	}
+
+	// 6. HEAD on 405 writes no body bytes
+	headRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(headRec, httptest.NewRequest("HEAD", "http://example.com/_arc/action/ping", nil))
+	if headRec.Code != http.StatusMethodNotAllowed || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD 405: expected 405 with empty body, got %d body=%q", headRec.Code, headRec.Body.String())
+	}
+}
+
+func TestFailedParentCancelsChildAsyncAndExcludesFailedLayoutKey(t *testing.T) {
+	childCanceled := make(chan struct{})
+	app := arc.New(arc.WithEntry("/assets/main.js"), arc.WithLogger(slog.New(slog.DiscardHandler)))
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+		return map[string]any{
+			"banner": arc.Async(ctx, func(ctx context.Context) (string, error) {
+				return "parent-banner", nil
+			}),
+		}, nil
+	})
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		if r.PathValue("id") == "forbidden" {
+			return struct{}{}, arc.Forbidden("no access")
+		}
+		return struct{}{}, nil
+	}, arc.Parent(root))
+	arc.Page(app, "/projects/{id}/secret", "secret", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+		return map[string]any{
+			"secret": arc.Async(ctx, func(ctx context.Context) (string, error) {
+				<-ctx.Done()
+				close(childCanceled)
+				return "TOP-SECRET-VALUE", nil
+			}),
+		}, nil
+	}, arc.Parent(proj))
+
+	req := httptest.NewRequest("GET", "http://example.com/projects/forbidden/secret", nil)
+	req.Header.Set("Accept", "application/x-ndjson")
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+
+	<-childCanceled
+	body := rec.Body.String()
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d: %s", rec.Code, body)
+	}
+	if strings.Contains(body, "TOP-SECRET-VALUE") {
+		t.Fatalf("descendant async secret leaked into 403 response:\n%s", body)
+	}
+	if !strings.Contains(body, `"parent-banner"`) {
+		t.Fatalf("succeeded parent async should still stream:\n%s", body)
+	}
+	// Failed layout "project" must NOT be in layoutKeys, while succeeded "root" is.
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	var errFrame struct {
+		LayoutKeys map[string]string `json:"layoutKeys"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &errFrame); err != nil {
+		t.Fatalf("invalid error frame: %v", err)
+	}
+	if _, hasProj := errFrame.LayoutKeys["project"]; hasProj {
+		t.Fatalf("failed layout must be omitted from layoutKeys: %+v", errFrame.LayoutKeys)
+	}
+	if _, hasRoot := errFrame.LayoutKeys["root"]; !hasRoot {
+		t.Fatalf("succeeded parent layout missing from layoutKeys: %+v", errFrame.LayoutKeys)
+	}
+}
+
+func TestErrorClampingAndActionRevalidationStatusError(t *testing.T) {
+	if se := arc.Error(200, "").(*arc.StatusError); se.Status != http.StatusInternalServerError || se.Message != "Internal Server Error" {
+		t.Fatalf("expected clamping to 500 with default text, got %+v", se)
+	}
+
+	deleted := false
+	app := arc.New()
+	arc.Page(app, "/items/{id}", "item", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		if deleted {
+			return struct{}{}, arc.NotFound("item deleted")
+		}
+		return struct{}{}, nil
+	})
+	arc.Action(app, "items.delete", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+		deleted = true
+		return struct{}{}, nil
+	})
+
+	req := httptest.NewRequest("POST", "http://example.com/_arc/action/items.delete", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-ndjson")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("X-Arc-Route", "/items/1")
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[1], `"status":404`) || !strings.Contains(lines[1], `"item deleted"`) {
+		t.Fatalf("expected 404 error frame on revalidation after delete, got:\n%s", rec.Body.String())
+	}
 }

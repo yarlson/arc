@@ -107,7 +107,7 @@ The dev tools are active only while the Go server runs in dev mode.
 `ArcProvider` shows an overlay for:
 
 - Go build errors from `arc dev`
-- loader, action, and `Defer[T]` failures, with the panic location, the source lines around it, the stack trace, and editor links
+- unexpected 5xx loader, action, and `Defer[T]` failures, with the panic location, the source lines around it, the stack trace, and editor links (explicit 4xx `arc.NotFound`/`arc.Forbidden`/`arc.Error` responses render inside your route error boundary instead of opening the crash overlay)
 - render errors in your route components, including a route ID that is missing from `defineRoutes`
 
 Press `Esc` or click outside to close it. The next successful navigation or rebuild clears it.
@@ -121,7 +121,7 @@ An **arc** button appears in the bottom-left corner. It opens a panel with four 
 | Tab | Shows |
 | :--- | :--- |
 | routes | the route tree from Go with the active chain, each route's Go type, loader time, path params, and loader data, plus a button that reloads all loaders |
-| network | each page load, soft navigation, revalidation, and action, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
+| network | each page load, soft navigation, prefetch, revalidation, and action, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
 | actions | a log of action calls with input and output, and a form that sends JSON to any registered action, prefilled with the input type's zero value |
 | head | the resolved title, description, canonical URL, and Open Graph tags, a share-card preview, and warnings such as a relative `ogImage` |
 

@@ -94,11 +94,14 @@ func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 		t.Fatalf("/with-cookie must never be public or have s-maxage: %q", rec.Header().Get("Cache-Control"))
 	}
 
-	// Check /nostore -> no-store wins
+	// Check /nostore -> no-store wins and Vary is not added
 	nsRec := httptest.NewRecorder()
 	app.Handler().ServeHTTP(nsRec, httptest.NewRequest("GET", "http://example.com/nostore", nil))
 	if got := nsRec.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("/nostore Cache-Control = %q, want no-store", got)
+	}
+	if got := nsRec.Header().Get("Vary"); got != "" {
+		t.Fatalf("/nostore Vary = %q, want empty", got)
 	}
 
 	// Check /boom -> 500 never emits Cache-Control
@@ -119,5 +122,46 @@ func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 	app.Handler().ServeHTTP(privRec, privReq)
 	if got := privRec.Header().Get("Cache-Control"); got != "private, max-age=20, stale-while-revalidate=120" {
 		t.Fatalf("/priv/page Cache-Control = %q, want private, max-age=20, stale-while-revalidate=120", got)
+	}
+}
+
+func TestCacheControlPreservesMultiVaryAndNeverCachesNotFoundPage(t *testing.T) {
+	app := arc.New()
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		arc.AddHeader(ctx, "Vary", "Accept-Encoding")
+		arc.AddHeader(ctx, "Vary", "Accept-Language")
+		return struct{}{}, nil
+	}, arc.Cache(arc.CacheControl{Public: true, MaxAge: 60 * time.Second}))
+
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		arc.SetCacheControl(ctx, arc.CacheControl{Public: true, NoCache: true, MaxAge: 30 * time.Second})
+		return struct{}{}, nil
+	}, arc.Parent(root))
+
+	arc.NotFoundPage(app, "notFound", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root))
+
+	// 1. Multi-entry Vary headers are ALL preserved alongside Accept & X-Arc-Loaded.
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com/", nil))
+	if got := rec.Header().Get("Cache-Control"); got != "public, no-cache, max-age=30" {
+		t.Fatalf("Cache-Control = %q, want public, no-cache, max-age=30", got)
+	}
+	vary := rec.Header().Get("Vary")
+	for _, tok := range []string{"Accept-Encoding", "Accept-Language", "Accept", "X-Arc-Loaded"} {
+		if !strings.Contains(vary, tok) {
+			t.Fatalf("Vary %q missing %q", vary, tok)
+		}
+	}
+
+	// 2. NotFoundPage (404) must NOT inherit root's public Cache-Control.
+	nfRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(nfRec, httptest.NewRequest("GET", "http://example.com/missing", nil))
+	if nfRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", nfRec.Code)
+	}
+	if got := nfRec.Header().Get("Cache-Control"); got != "" {
+		t.Fatalf("404 NotFoundPage must not inherit root Cache-Control, got %q", got)
 	}
 }

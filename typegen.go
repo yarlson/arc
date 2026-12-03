@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,9 +13,8 @@ import (
 )
 
 var (
-	timeReflectType       = reflect.TypeFor[time.Time]()
-	fileHeaderReflectType = reflect.TypeFor[multipart.FileHeader]()
-	deferReflectIface     = reflect.TypeFor[deferMarker]()
+	timeReflectType   = reflect.TypeFor[time.Time]()
+	deferReflectIface = reflect.TypeFor[deferMarker]()
 )
 
 type tsEmitter struct {
@@ -51,9 +49,6 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 	}
 	if t == fileHeaderPtrType {
 		return "File | null"
-	}
-	if t == fileHeaderReflectType {
-		return "File"
 	}
 	if t.Kind() == reflect.Pointer {
 		return e.tsType(t.Elem()) + " | null"

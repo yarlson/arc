@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type deferMarker interface {
@@ -31,24 +33,44 @@ func (d Defer[T]) MarshalJSON() ([]byte, error) {
 }
 
 type deferFrame struct {
-	Kind  string   `json:"kind"`
-	ID    int64    `json:"id"`
-	OK    bool     `json:"ok"`
-	Value any      `json:"value,omitempty"`
-	Error string   `json:"error,omitempty"`
-	Dev   *failure `json:"dev,omitempty"`
+	Kind     string   `json:"kind"`
+	ID       int64    `json:"id"`
+	OK       bool     `json:"ok"`
+	Value    any      `json:"value,omitempty"`
+	Error    string   `json:"error,omitempty"`
+	Dev      *failure `json:"dev,omitempty"`
+	routeIdx int      `json:"-"`
 }
 
 type streamKey struct{}
 
+// routeIdxKey and routeCancelCtxKey associate a loader's Async calls with its
+// position in the route chain so failed/descendant routes can be canceled and
+// filtered out without tying Async cancellation to per-loader hook timeouts.
+type routeIdxKey struct{}
+type routeCancelCtxKey struct{}
+
+// valueOnlyContext pairs the lifetime/cancellation of cancelParent with the
+// context values of values (e.g., trace spans attached by Hooks.OnLoader).
+type valueOnlyContext struct {
+	cancelParent context.Context
+	values       context.Context
+}
+
+func (c valueOnlyContext) Deadline() (time.Time, bool) { return c.cancelParent.Deadline() }
+func (c valueOnlyContext) Done() <-chan struct{}       { return c.cancelParent.Done() }
+func (c valueOnlyContext) Err() error                  { return c.cancelParent.Err() }
+func (c valueOnlyContext) Value(key any) any           { return c.values.Value(key) }
+
 type deferStream struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	nextID atomic.Int64
-	frames chan deferFrame
-	wg     sync.WaitGroup
-	app    *App
-	path   string // request path without the query string, for logs
+	ctx         context.Context
+	cancel      context.CancelFunc
+	nextID      atomic.Int64
+	maxRouteIdx atomic.Int32
+	frames      chan deferFrame
+	wg          sync.WaitGroup
+	app         *App
+	path        string // request path without the query string, for logs
 }
 
 // routeKey holds the ID of the route whose loader received the context.
@@ -62,9 +84,18 @@ func (a *App) newDeferStream(r *http.Request) (*deferStream, context.Context) {
 		app:    a,
 		path:   r.URL.Path,
 	}
+	s.maxRouteIdx.Store(math.MaxInt32)
 	// Store the stream-bearing context on s so nested Async calls inherit it.
 	s.ctx = context.WithValue(cctx, streamKey{}, s)
 	return s, s.ctx
+}
+
+func (s *deferStream) setMaxRouteIdx(maxIdx int) {
+	s.maxRouteIdx.Store(int32(maxIdx))
+}
+
+func (s *deferStream) allowFrame(frame deferFrame) bool {
+	return int32(frame.routeIdx) <= s.maxRouteIdx.Load()
 }
 
 // Async schedules fn on a request-scoped goroutine and returns a Defer[T]
@@ -77,12 +108,15 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 	id := s.nextID.Add(1)
 	source := callerSource(2)
 	route, _ := ctx.Value(routeKey{}).(string)
+	routeIdx, _ := ctx.Value(routeIdxKey{}).(int)
+	cancelParent, ok := ctx.Value(routeCancelCtxKey{}).(context.Context)
+	if !ok || cancelParent == nil {
+		cancelParent = s.ctx
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		// Inherit values (such as trace spans from Hooks.OnLoader) from the caller ctx,
-		// which is derived from s.ctx and therefore cancels when the request/stream ends.
-		asyncCtx := ctx
+		asyncCtx := context.Context(valueOnlyContext{cancelParent: cancelParent, values: ctx})
 		var finish func(error)
 		if s.app != nil && s.app.hooks.OnDefer != nil {
 			var nextCtx context.Context
@@ -111,15 +145,19 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 			val, err = fn(asyncCtx)
 		}()
 
-		frame := deferFrame{Kind: "defer", ID: id, OK: err == nil}
+		frame := deferFrame{Kind: "defer", ID: id, OK: err == nil, routeIdx: routeIdx}
+		if !s.allowFrame(frame) {
+			return
+		}
 		if err != nil {
-			frame.Error, frame.Dev = s.reportFailure(id, route, source, err)
+			frame.Error, frame.Dev = s.reportFailure(cancelParent, id, route, source, err)
 		} else {
 			frame.Value = val
 		}
 
 		select {
 		case s.frames <- frame:
+		case <-cancelParent.Done():
 		case <-s.ctx.Done():
 		}
 	}()
@@ -129,8 +167,8 @@ func Async[T any](ctx context.Context, fn func(context.Context) (T, error)) Defe
 // reportFailure logs a failed deferred value and returns what the client gets:
 // in dev mode the real message and the failure details, otherwise a generic
 // message only.
-func (s *deferStream) reportFailure(id int64, route, source string, err error) (string, *failure) {
-	if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
+func (s *deferStream) reportFailure(cancelParent context.Context, id int64, route, source string, err error) (string, *failure) {
+	if errors.Is(err, context.Canceled) && (s.ctx.Err() != nil || cancelParent.Err() != nil) {
 		return "deferred load failed", nil
 	}
 	f := describeFailure(err)

@@ -143,9 +143,9 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nw := &ndjsonRedirectWriter{w: w}
-	wrapped := wrapMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	wrapped := wrapMiddleware(http.HandlerFunc(func(innerW http.ResponseWriter, r *http.Request) {
 		nw.passed = true
-		run(w, r)
+		run(innerW, r)
 	}), mw)
 	wrapped.ServeHTTP(nw, r)
 }
@@ -163,6 +163,13 @@ func (a *App) executeAction(w http.ResponseWriter, r *http.Request, act register
 			r = r.WithContext(nextCtx)
 		}
 	}
+	// Clean up multipart temp files on the final r (middleware or OnAction may
+	// have shallow-copied r via r.WithContext before ParseMultipartForm ran).
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	out, err := invokeAction(act, r)
 	if finish != nil {
 		finish(err)
@@ -346,6 +353,8 @@ func safeRefererPath(r *http.Request) string {
 	return "/"
 }
 
+const maxMultipartMemory int64 = 10 << 20 // 10 MiB before spilling to temp files
+
 func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error {
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
@@ -364,7 +373,8 @@ func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error 
 	}
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(maxMemory); err != nil {
+		memLimit := min(maxMemory, maxMultipartMemory)
+		if err := r.ParseMultipartForm(memLimit); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				return err

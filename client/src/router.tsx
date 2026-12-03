@@ -141,6 +141,8 @@ interface RouterState {
   navigating: boolean;
   pendingUrl: string | null;
   error: ArcError | null;
+  /** Route-level loader error rendered inside the owning route's ErrorBoundary. */
+  routeError: ArcError | null;
   /** The last `arc dev` build failure; cleared by the next successful rebuild. */
   buildError: string | null;
   dev?: DevInfo;
@@ -204,10 +206,19 @@ const PREFETCH_TTL_MS = 30_000;
 const PREFETCH_INTENT_DELAY_MS = 60;
 
 function canPrefetchPath(to: string, currentUrl: string): string | null {
-  if (!to || !to.startsWith("/") || to.startsWith("//")) return null;
+  if (!to || !to.startsWith("/") || to.startsWith("//") || to.startsWith("/\\")) return null;
   const hashIndex = to.indexOf("#");
   const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
   if (!path || path === currentUrl) return null;
+  if (typeof window !== "undefined" && window.location?.origin) {
+    try {
+      if (new URL(path, window.location.origin).origin !== window.location.origin) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
   return path;
 }
 
@@ -383,15 +394,27 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
   for (const m of init.matches) {
     dataByID[m.id] = reviveData(m.data, store);
   }
+  const routeError = init.error?.route ? init.error : null;
+  const layoutKeys = { ...(init.layoutKeys ?? {}) };
+  if (routeError?.route) {
+    const errIdx = init.chain.indexOf(routeError.route);
+    if (errIdx !== -1) {
+      for (let i = errIdx; i < init.chain.length; i++) {
+        delete layoutKeys[init.chain[i]];
+        delete dataByID[init.chain[i]];
+      }
+    }
+  }
   return {
     url: init.url,
     chain: init.chain,
     dataByID,
     params: init.params ?? {},
-    layoutKeys: init.layoutKeys ?? {},
+    layoutKeys,
     navigating: false,
     pendingUrl: null,
     error: init.error ?? null,
+    routeError,
     buildError: null,
     dev: init.dev,
     headByID: init.heads ?? {},
@@ -414,16 +437,25 @@ function deferError(frame: DeferFrame): ArcError | null {
 
 type HistoryUpdate = "push" | "replace" | "none";
 
-function buildLoadedHeader(chain: string[], layoutKeys: Record<string, string>): string {
+function buildLoadedHeader(state: RouterState): string {
+  const { chain, layoutKeys, routeError, dataByID } = state;
   if (chain.length <= 1) return "";
+  let limit = chain.length - 1;
+  if (routeError?.route) {
+    const errIdx = chain.indexOf(routeError.route);
+    if (errIdx !== -1 && errIdx < limit) {
+      limit = errIdx;
+    }
+  }
+  if (limit <= 0) return "";
   if (Object.keys(layoutKeys).length === 0) {
     // Legacy payloads without layoutKeys only reuse the root layout automatically.
-    return chain[0];
+    return Object.hasOwn(dataByID, chain[0]) ? chain[0] : "";
   }
   const tokens: string[] = [];
-  for (let i = 0; i < chain.length - 1; i++) {
+  for (let i = 0; i < limit; i++) {
     const id = chain[i];
-    if (id in layoutKeys) {
+    if (Object.hasOwn(layoutKeys, id) && Object.hasOwn(dataByID, id)) {
       const k = layoutKeys[id];
       tokens.push(k ? `${id}:${k}` : id);
     }
@@ -515,7 +547,6 @@ class RouteErrorBoundary extends React.Component<
   }
 
   private handleReset = () => {
-    this.setState({ renderError: null, rethrow: null });
     this.props.onReset();
   };
 
@@ -699,15 +730,27 @@ export function ArcProvider({
           for (const m of frame.matches ?? []) {
             nextData[m.id] = reviveData(m.data, store);
           }
+          const nextLayoutKeys = { ...(frame.layoutKeys ?? {}) };
+          const activeRouteError = routeError?.route ? routeError : null;
+          if (activeRouteError?.route) {
+            const errIdx = frame.chain.indexOf(activeRouteError.route);
+            if (errIdx !== -1) {
+              for (let i = errIdx; i < frame.chain.length; i++) {
+                delete nextData[frame.chain[i]];
+                delete nextLayoutKeys[frame.chain[i]];
+              }
+            }
+          }
           return {
             url: frame.url,
             chain: frame.chain,
             dataByID: nextData,
             params: frame.params ?? {},
-            layoutKeys: frame.layoutKeys ?? {},
+            layoutKeys: nextLayoutKeys,
             navigating: false,
             pendingUrl: null,
             error: routeError,
+            routeError: activeRouteError,
             buildError: prev.buildError,
             dev: frame.dev ?? prev.dev,
             headByID: { ...prev.headByID, ...frame.heads },
@@ -723,7 +766,7 @@ export function ArcProvider({
     (to: string) => {
       const path = canPrefetchPath(to, stateRef.current.url);
       if (!path) return;
-      const loadedHeader = buildLoadedHeader(stateRef.current.chain, stateRef.current.layoutKeys);
+      const loadedHeader = buildLoadedHeader(stateRef.current);
       const cache = prefetchCacheRef.current;
       const existing = cache.get(path);
       if (
@@ -731,6 +774,9 @@ export function ArcProvider({
         existing.loadedHeader === loadedHeader &&
         Date.now() - existing.fetchedAt < PREFETCH_TTL_MS
       ) {
+        // Refresh insertion order for true LRU eviction.
+        cache.delete(path);
+        cache.set(path, existing);
         return;
       }
       if (existing) {
@@ -768,6 +814,10 @@ export function ArcProvider({
       };
       cache.set(path, entry);
 
+      const deleteIfCurrent = () => {
+        if (cache.get(path) === entry) cache.delete(path);
+      };
+
       entry.done = (async () => {
         try {
           const res = await fetchFn(path, { headers, signal: controller.signal });
@@ -775,11 +825,12 @@ export function ArcProvider({
           req?.update({ status: res.status });
           if (!isNDJSONResponse(res)) {
             const error = await responseError(res);
+            if (controller.signal.aborted) return;
             req?.update({ end: performance.now(), error: error.message });
             if (entry.callbacks) {
               entry.callbacks.onError(error, undefined, store);
             } else {
-              cache.delete(path);
+              deleteIfCurrent();
             }
             return;
           }
@@ -800,7 +851,12 @@ export function ArcProvider({
               entry.error = error;
               entry.errorPayload = payload;
               req?.update({ end: performance.now(), error: error.message });
-              entry.callbacks?.onError(error, payload, store);
+              if (entry.callbacks) {
+                entry.callbacks.onError(error, payload, store);
+              } else if ((error.status ?? 500) >= 500) {
+                // Do not cache transient 5xx failures across future clicks.
+                deleteIfCurrent();
+              }
               return;
             }
             if (frame.kind === "init") {
@@ -823,6 +879,7 @@ export function ArcProvider({
         } catch (err: unknown) {
           if ((err as { name?: string })?.name === "AbortError") {
             if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
+            deleteIfCurrent();
             return;
           }
           const message = err instanceof Error ? err.message : String(err);
@@ -830,7 +887,7 @@ export function ArcProvider({
           if (entry.callbacks) {
             entry.callbacks.onError({ message }, undefined, store);
           } else {
-            cache.delete(path);
+            deleteIfCurrent();
           }
         }
       })();
@@ -856,9 +913,7 @@ export function ArcProvider({
       const headers: Record<string, string> = {
         Accept: "application/x-ndjson",
       };
-      const loadedHeader = opts?.revalidate
-        ? ""
-        : buildLoadedHeader(stateRef.current.chain, stateRef.current.layoutKeys);
+      const loadedHeader = opts?.revalidate ? "" : buildLoadedHeader(stateRef.current);
       if (loadedHeader) {
         headers["X-Arc-Loaded"] = loadedHeader;
       }
@@ -1058,8 +1113,7 @@ export function ArcProvider({
     async <Out = unknown,>(name: string, payload: unknown): Promise<ActionResult<Out>> => {
       const isFormData = typeof FormData !== "undefined" && payload instanceof FormData;
       const isFormParams = payload instanceof URLSearchParams;
-      const tracePayload = isFormParams ? Object.fromEntries(payload) : payload;
-      const req = trace("action", name, tracePayload);
+      const req = trace("action", name, payload);
 
       const actionID = pendingActionIDRef.current++;
       clearPrefetchCache();
@@ -1128,7 +1182,7 @@ export function ArcProvider({
             return;
           }
           if (frame.kind === "error") {
-            const error = frameError(frame, res.status);
+            const error = frameError(frame, res.status >= 400 ? res.status : 500);
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
               sawInitOrRedirect = true;
               const errPayload = frame as unknown as InitPayload;
@@ -1161,6 +1215,10 @@ export function ArcProvider({
         }
 
         return actionResult;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        req?.update({ end: performance.now(), error: message });
+        return { ok: false, error: message };
       } finally {
         clearPrefetchCache();
         notifyPendingActions(pendingActionsRef.current.filter((a) => a.id !== actionID));
@@ -1191,8 +1249,8 @@ export function ArcProvider({
     fetch: fetchFn,
   };
 
-  const errorOwner = resolveErrorOwner(state.chain, routes, state.error);
-  const rootRouteError = rootID && errorOwner === rootID ? state.error : null;
+  const errorOwner = resolveErrorOwner(state.chain, routes, state.routeError);
+  const rootRouteError = rootID && errorOwner === rootID ? state.routeError : null;
   const RootFallback = rootEntry.ErrorComponent ?? errorFallback ?? DefaultErrorFallback;
   const resetKey = `${state.revision}:${state.url}`;
   const onRenderError = DevRoot ? setError : undefined;
@@ -1243,8 +1301,8 @@ export function Outlet() {
   if (!nextID) return null;
   const entry = resolveRouteEntry(ctx.routes[nextID]);
   const Comp = entry.Component;
-  const errorOwner = resolveErrorOwner(ctx.state.chain, ctx.routes, ctx.state.error);
-  const routeError = errorOwner === nextID ? ctx.state.error : null;
+  const errorOwner = resolveErrorOwner(ctx.state.chain, ctx.routes, ctx.state.routeError);
+  const routeError = errorOwner === nextID ? ctx.state.routeError : null;
   if (!Comp && !routeError) throw missingRouteError(nextID);
 
   const catchHere =
@@ -1350,8 +1408,11 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [data, setData] = useState<Out | undefined>(undefined);
+  const inFlightRef = useRef(0);
+  const seqRef = useRef(0);
 
   const reset = useCallback(() => {
+    seqRef.current++;
     setError(null);
     setFieldErrors({});
     setData(undefined);
@@ -1359,20 +1420,29 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
 
   const submit = useCallback(
     async (input: In | FormData) => {
+      const seq = ++seqRef.current;
+      inFlightRef.current++;
       setPending(true);
       setError(null);
       setFieldErrors({});
       try {
         const res = await ctx.submitAction<Out>(name, input);
-        if (!res.ok) {
-          setError(res.error ?? "action failed");
-          setFieldErrors(res.fields ?? {});
-        } else {
-          setData(res.data);
+        if (seq === seqRef.current) {
+          if (!res.ok) {
+            setError(res.error ?? "action failed");
+            setFieldErrors(res.fields ?? {});
+          } else {
+            setError(null);
+            setFieldErrors({});
+            setData(res.data);
+          }
         }
         return res;
       } finally {
-        setPending(false);
+        inFlightRef.current--;
+        if (inFlightRef.current === 0) {
+          setPending(false);
+        }
       }
     },
     [ctx, name]
@@ -1447,6 +1517,7 @@ export function Link({
   ...rest
 }: LinkProps) {
   const ctx = useContext(RouterContext);
+  const prefetchFn = ctx?.prefetch;
   const anchorRef = useRef<HTMLAnchorElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1458,29 +1529,29 @@ export function Link({
   }, []);
 
   const scheduleIntent = useCallback(() => {
-    if (!ctx || prefetch !== "intent") return;
+    if (!prefetchFn || prefetch !== "intent") return;
     cancelIntent();
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
-      ctx.prefetch(to);
+      prefetchFn(to);
     }, PREFETCH_INTENT_DELAY_MS);
-  }, [cancelIntent, ctx, prefetch, to]);
+  }, [cancelIntent, prefetchFn, prefetch, to]);
 
   useEffect(() => cancelIntent, [cancelIntent]);
 
   useEffect(() => {
-    if (!ctx || prefetch !== "render" || isSaveDataEnabled()) return;
+    if (!prefetchFn || prefetch !== "render" || isSaveDataEnabled()) return;
     const el = anchorRef.current;
     if (!el || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
-        ctx.prefetch(to);
+        prefetchFn(to);
         observer.disconnect();
       }
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [ctx, prefetch, to]);
+  }, [prefetchFn, prefetch, to]);
 
   return (
     <a
@@ -1551,6 +1622,8 @@ export function Form<Out = unknown>({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const inFlightRef = useRef(0);
+  const seqRef = useRef(0);
 
   const formState = useMemo<FormState>(
     () => ({ pending, error, fieldErrors }),
@@ -1580,22 +1653,31 @@ export function Form<Out = unknown>({
           });
           payload = params;
         }
+        const seq = ++seqRef.current;
+        inFlightRef.current++;
         setPending(true);
         setError(null);
         setFieldErrors({});
         void ctx
           .submitAction<Out>(action, payload)
           .then((res) => {
-            if (res.ok) {
-              if (resetOnSuccess) formEl.reset();
-            } else {
-              setError(res.error ?? "action failed");
-              setFieldErrors(res.fields ?? {});
+            if (seq === seqRef.current) {
+              if (res.ok) {
+                setError(null);
+                setFieldErrors({});
+                if (resetOnSuccess) formEl.reset();
+              } else {
+                setError(res.error ?? "action failed");
+                setFieldErrors(res.fields ?? {});
+              }
             }
             onResult?.(res);
           })
           .finally(() => {
-            setPending(false);
+            inFlightRef.current--;
+            if (inFlightRef.current === 0) {
+              setPending(false);
+            }
           });
       }}
     >

@@ -125,29 +125,32 @@ func formatMergedCacheControl(policies []CacheControl, hasSetCookie bool) (value
 }
 
 func addVaryTokens(h http.Header, tokens ...string) {
-	existing := make(map[string]bool)
+	seen := make(map[string]bool)
+	var all []string
 	for _, val := range h.Values("Vary") {
 		for tok := range strings.SplitSeq(val, ",") {
 			tok = strings.TrimSpace(tok)
-			if tok != "" {
-				existing[strings.ToLower(tok)] = true
+			if tok == "" {
+				continue
+			}
+			lower := strings.ToLower(tok)
+			if !seen[lower] {
+				seen[lower] = true
+				all = append(all, tok)
 			}
 		}
 	}
-	var missing []string
+	added := false
 	for _, tok := range tokens {
-		if !existing[strings.ToLower(tok)] {
-			missing = append(missing, tok)
-			existing[strings.ToLower(tok)] = true
+		lower := strings.ToLower(tok)
+		if !seen[lower] {
+			seen[lower] = true
+			all = append(all, tok)
+			added = true
 		}
 	}
-	if len(missing) == 0 {
+	if !added {
 		return
 	}
-	cur := h.Get("Vary")
-	if cur == "" {
-		h.Set("Vary", strings.Join(missing, ", "))
-		return
-	}
-	h.Set("Vary", cur+", "+strings.Join(missing, ", "))
+	h.Set("Vary", strings.Join(all, ", "))
 }

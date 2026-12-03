@@ -67,6 +67,13 @@ func TestRunLoaderReturnsLoaderError(t *testing.T) {
 	if !errors.As(res.Err, &se) || se.Status != http.StatusNotFound || se.Message != "item missing" {
 		t.Fatalf("expected 404 StatusError, got %v", res.Err)
 	}
+
+	panicRes := arctest.RunLoader(t, func(ctx context.Context, r *http.Request) (struct{}, error) {
+		panic("boom")
+	}, nil)
+	if panicRes.Err == nil || !strings.Contains(panicRes.Err.Error(), "panic: boom") {
+		t.Fatalf("expected panic error in RunLoader, got %v", panicRes.Err)
+	}
 }
 
 func TestDecodeNDJSONParsesActionInitDeferRedirectAndErrorFrames(t *testing.T) {

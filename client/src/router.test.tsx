@@ -1060,7 +1060,7 @@ describe("review findings", () => {
   });
 });
 
-describe("Phase 1 error boundaries and status errors", () => {
+describe("route error boundaries and status errors", () => {
   test("renders route error component on 404 soft nav while preserving parent layout and history", async () => {
     window.history.replaceState(null, "", "/posts/1");
     function Root() {
@@ -1143,74 +1143,160 @@ describe("Phase 1 error boundaries and status errors", () => {
     await app.unmount();
   });
 
-  test("bubbles server and render errors to nearest ancestor error boundary and resets on navigation", async () => {
+  test("bubbles server and render errors to nearest ancestor error boundary, resets on navigation and reset(), and catches rejected Defer", async () => {
     const original = console.error;
     console.error = () => {};
+    try {
+      let revalCount = 0;
+      let shouldCrash = true;
 
-    function Root() {
-      return (
-        <div>
-          <Link data-testid="safe" to="/safe">Safe</Link>
-          <Outlet />
-        </div>
-      );
-    }
-    function RootError({ error }: { error: { status?: number; message: string }; reset: () => void }) {
-      return <div data-testid="root-err">{`${error.status ?? "render"}: ${error.message}`}</div>;
-    }
-    function CrashPage(): React.ReactElement {
-      throw new Error("boom in render");
-    }
+      function Root() {
+        return (
+          <div>
+            <Link data-testid="safe" to="/safe">Safe</Link>
+            <Outlet />
+          </div>
+        );
+      }
+      function RootError({ error, reset }: { error: { status?: number; message: string }; reset: () => void }) {
+        return (
+          <div>
+            <span data-testid="root-err">{`${error.status ?? "render"}: ${error.message}`}</span>
+            <button data-testid="retry" onClick={reset}>Retry</button>
+          </div>
+        );
+      }
+      function CrashPage(): React.ReactElement {
+        if (shouldCrash) throw new Error("boom in render");
+        return <span data-testid="recovered">recovered</span>;
+      }
+      function DeferConsumer({ promise }: { promise: Promise<string> }) {
+        return <span>{use(promise)}</span>;
+      }
+      function DeferPage() {
+        const data = useLoaderData<{ val: Promise<string> }>();
+        return (
+          <Suspense fallback={<span>loading</span>}>
+            <DeferConsumer promise={data.val} />
+          </Suspense>
+        );
+      }
 
-    const mockFetch = (async () =>
-      ndjson({
-        kind: "init",
-        url: "/safe",
-        chain: ["root", "safe"],
-        matches: [
-          { id: "root", data: {} },
-          { id: "safe", data: {} },
-        ],
-      })) as unknown as typeof fetch;
-
-    // 1. Server error on leaf without its own error component bubbles to root's error component
-    const app1 = await mount(
-      <ArcProvider
-        routes={defineRoutes({
-          root: { component: Root, error: RootError },
-          post: () => <span data-testid="post">ok</span>,
-        })}
-        initialPayload={{
-          url: "/posts/403",
-          chain: ["root", "post"],
-          matches: [{ id: "root", data: {} }],
-          error: { status: 403, message: "forbidden", route: "post" },
-        }}
-        fetchImpl={mockFetch}
-      />
-    );
-    expect(app1.text("root-err")).toBe("403: forbidden");
-    await app1.unmount();
-
-    // 2. Render error in leaf bubbles to root's error component
-    const app2 = await mount(
-      <ArcProvider
-        routes={defineRoutes({
-          root: { component: Root, error: RootError },
-          crash: CrashPage,
-          safe: () => <span data-testid="safe-page">ok</span>,
-        })}
-        initialPayload={{
+      const mockFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/safe") {
+          return ndjson({
+            kind: "init",
+            url: "/safe",
+            chain: ["root", "safe"],
+            matches: [
+              { id: "root", data: {} },
+              { id: "safe", data: {} },
+            ],
+          });
+        }
+        revalCount++;
+        shouldCrash = false;
+        return ndjson({
+          kind: "init",
           url: "/crash",
           chain: ["root", "crash"],
-          matches: [{ id: "root", data: {} }, { id: "crash", data: {} }],
-        }}
-        fetchImpl={mockFetch}
-      />
-    );
-    expect(app2.text("root-err")).toBe("render: boom in render");
-    console.error = original;
-    await app2.unmount();
+          matches: [
+            { id: "root", data: {} },
+            { id: "crash", data: {} },
+          ],
+        });
+      }) as typeof fetch;
+
+      // 1. Server error on leaf without its own error component bubbles to root's error component
+      const app1 = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: { component: Root, error: RootError },
+            post: () => <span data-testid="post">ok</span>,
+          })}
+          initialPayload={{
+            url: "/posts/403",
+            chain: ["root", "post"],
+            matches: [{ id: "root", data: {} }],
+            error: { status: 403, message: "forbidden", route: "post" },
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+      expect(app1.text("root-err")).toBe("403: forbidden");
+      await app1.unmount();
+
+      // 2. Render error in leaf bubbles to root's error component; reset() revalidates cleanly
+      const app2 = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: { component: Root, error: RootError },
+            crash: CrashPage,
+            safe: () => <span data-testid="safe-page">ok</span>,
+          })}
+          initialPayload={{
+            url: "/crash",
+            chain: ["root", "crash"],
+            matches: [{ id: "root", data: {} }, { id: "crash", data: {} }],
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+      expect(app2.text("root-err")).toBe("render: boom in render");
+      await app2.click("retry");
+      expect(revalCount).toBe(1);
+      expect(app2.text("recovered")).toBe("recovered");
+      await app2.unmount();
+
+      // 3. Leaf render error resets on navigation from parent layout & rejected Defer caught by DefaultErrorFallback
+      shouldCrash = true;
+      const app3 = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: Root,
+            crash: CrashPage,
+            safe: () => <span data-testid="safe-page">safe</span>,
+            defer: DeferPage,
+          })}
+          initialPayload={{
+            url: "/crash",
+            chain: ["root", "crash"],
+            matches: [{ id: "root", data: {} }, { id: "crash", data: {} }],
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+      expect(app3.rootEl.querySelector("[data-arc-error-boundary]")?.textContent).toContain("boom in render");
+      await app3.click("safe");
+      expect(app3.text("safe-page")).toBe("safe");
+      await app3.unmount();
+
+      const app4 = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: () => <Outlet />,
+            defer: DeferPage,
+          })}
+          initialPayload={{
+            url: "/defer",
+            chain: ["root", "defer"],
+            matches: [
+              { id: "root", data: {} },
+              { id: "defer", data: { val: { $defer: 1 } } },
+            ],
+          }}
+        />
+      );
+      await act(async () => {
+        window.__ARC_PUSH__?.({ kind: "defer", id: 1, ok: false, error: "deferred load failed" });
+      });
+      await flush();
+      expect(app4.rootEl.querySelector("[data-arc-error-boundary]")?.textContent).toContain("deferred load failed");
+      await app4.unmount();
+    } finally {
+      console.error = original;
+    }
   });
 
   test("uses ArcProvider errorFallback for leaf errors while keeping parent layout mounted", async () => {
@@ -1268,9 +1354,102 @@ describe("Phase 1 error boundaries and status errors", () => {
     expect(shadow?.querySelector(".overlay")).toBeNull();
     await app.unmount();
   });
+
+  test("dev overlay dismiss keeps route error boundary mounted and failed Defer respects local ErrorBoundary", async () => {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      // 1. Dismissing 500 dev overlay keeps route error boundary mounted
+      function PostError({ error }: { error: { status?: number; message: string }; reset: () => void }) {
+        return <div data-testid="post-err">{error.message}</div>;
+      }
+      const app1 = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: () => <Outlet />,
+            post: { component: () => <span data-testid="post-ok">ok</span>, error: PostError },
+          })}
+          initialPayload={{
+            url: "/posts/broken",
+            chain: ["root", "post"],
+            matches: [{ id: "root", data: {} }],
+            error: { status: 500, message: "boom", route: "post", stack: "goroutine 1" },
+            dev: devInfo(),
+          }}
+          fetchImpl={(async () => manifestResponse()) as unknown as typeof fetch}
+        />
+      );
+      await waitForDevTools(".overlay");
+      const shadow = document.querySelector("arc-devtools")!.shadowRoot!;
+      await act(async () => {
+        (shadow.querySelector(".overlay") as HTMLElement).click();
+      });
+      expect(shadow.querySelector(".overlay")).toBeNull();
+      expect(app1.text("post-err")).toBe("boom");
+      expect(app1.text("post-ok")).toBeUndefined();
+      await app1.unmount();
+
+      // 2. Failed Defer in dev mode with frame.dev.route does NOT unmount route or bypass local boundary
+      class LocalBoundary extends React.Component<
+        { children: React.ReactNode },
+        { err: string | null }
+      > {
+        state = { err: null as string | null };
+        static getDerivedStateFromError(e: Error) {
+          return { err: e.message };
+        }
+        render() {
+          return this.state.err ? <span data-testid="local-err">{this.state.err}</span> : this.props.children;
+        }
+      }
+      function Widget({ promise }: { promise: Promise<string> }) {
+        return <span>{use(promise)}</span>;
+      }
+      function Page() {
+        const data = useLoaderData<{ w: Promise<string> }>();
+        return (
+          <div>
+            <span data-testid="page-alive">alive</span>
+            <LocalBoundary>
+              <Suspense fallback={<span>loading</span>}>
+                <Widget promise={data.w} />
+              </Suspense>
+            </LocalBoundary>
+          </div>
+        );
+      }
+      const app2 = await mount(
+        <ArcProvider
+          routes={defineRoutes({ page: Page })}
+          initialPayload={{
+            url: "/w",
+            chain: ["page"],
+            matches: [{ id: "page", data: { w: { $defer: 1 } } }],
+            dev: devInfo(),
+          }}
+          fetchImpl={(async () => manifestResponse()) as unknown as typeof fetch}
+        />
+      );
+      await act(async () => {
+        window.__ARC_PUSH__?.({
+          kind: "defer",
+          id: 1,
+          ok: false,
+          error: "widget failed",
+          dev: { message: "widget failed", route: "page" },
+        });
+      });
+      await flush();
+      expect(app2.text("page-alive")).toBe("alive");
+      expect(app2.text("local-err")).toBe("widget failed");
+      await app2.unmount();
+    } finally {
+      console.error = original;
+    }
+  });
 });
 
-describe("Phase 2 multipart forms, field errors, and transitions", () => {
+describe("multipart forms, field errors, and transitions", () => {
   test("multipart Form and useAction send FormData without Content-Type and devtrace summarizes Files", async () => {
     devTrace.clear();
     let seenHeaders: Record<string, string> = {};
@@ -1556,9 +1735,90 @@ describe("Phase 2 multipart forms, field errors, and transitions", () => {
 
     await app.unmount();
   });
+
+  test("submitAction catches network errors cleanly and concurrent submissions do not leave stale errors", async () => {
+    devTrace.clear();
+    let resolvers: Array<(res: Response) => void> = [];
+    let mode: "network-error" | "concurrent" = "network-error";
+
+    function Page() {
+      const actHook = useAction<{ n: number }, { n: number }>("items.update");
+      return (
+        <div>
+          <span data-testid="pending">{String(actHook.pending)}</span>
+          <span data-testid="err">{actHook.error ?? ""}</span>
+          <span data-testid="field">{actHook.fieldErrors.n ?? ""}</span>
+          <span data-testid="data">{actHook.data?.n ?? ""}</span>
+          <button data-testid="run1" onClick={() => void actHook.submit({ n: 1 })}>1</button>
+          <button data-testid="run2" onClick={() => void actHook.submit({ n: 2 })}>2</button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === "/_arc/dev/manifest") return manifestResponse();
+      if (mode === "network-error") {
+        throw new Error("offline");
+      }
+      return await new Promise<Response>((resolve) => {
+        resolvers.push(resolve);
+      });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/", chain: ["page"], matches: [{ id: "page", data: {} }], dev: devInfo() }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Network error caught -> surfaces in hook.error and ends devTrace
+    await app.click("run1");
+    expect(app.text("err")).toBe("offline");
+    expect(app.text("pending")).toBe("false");
+    const lastTrace = [...devTrace.list()].reverse().find((r) => r.kind === "action");
+    expect(lastTrace?.error).toBe("offline");
+    expect(lastTrace?.end).toBeDefined();
+
+    // 2. Concurrent submissions: #1 fails with 422 while #2 is still in flight; #2 succeeds and clears errors
+    mode = "concurrent";
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="run1"]') as HTMLElement).click();
+    });
+    await act(async () => {
+      (app.rootEl.querySelector('[data-testid="run2"]') as HTMLElement).click();
+    });
+    expect(app.text("pending")).toBe("true");
+    expect(resolvers.length).toBe(2);
+
+    // Resolve #1 (stale) with 422 -> must NOT clear pending or clobber #2's state
+    await act(async () => {
+      resolvers[0](
+        new Response(
+          JSON.stringify({ kind: "action", ok: false, error: "bad 1", fields: { n: "stale" } }),
+          { status: 422, headers: { "Content-Type": "application/x-ndjson" } }
+        )
+      );
+    });
+    await flush();
+    expect(app.text("pending")).toBe("true");
+    expect(app.text("field")).toBe("");
+
+    // Resolve #2 (latest) with 200 -> pending becomes false, data=2, no stale errors
+    await act(async () => {
+      resolvers[1](ndjson({ kind: "action", ok: true, data: { n: 2 } }));
+    });
+    await flush();
+    expect(app.text("pending")).toBe("false");
+    expect(app.text("err")).toBe("");
+    expect(app.text("field")).toBe("");
+    expect(app.text("data")).toBe("2");
+    await app.unmount();
+  });
 });
 
-describe("Phase 3 layout reuse, prefetching, and pendingUrl", () => {
+describe("layout reuse, prefetching, and pendingUrl", () => {
   test("sends intermediate layout keys in X-Arc-Loaded and exposes pendingUrl during navigation", async () => {
     let release!: () => void;
     const seenHeaders: Record<string, string>[] = [];
@@ -1807,5 +2067,111 @@ describe("Phase 3 layout reuse, prefetching, and pendingUrl", () => {
 
     Object.defineProperty(navigator, "connection", { value: origConn, configurable: true });
     Object.assign(globalThis, { IntersectionObserver: origIO });
+  });
+
+  test("failed layout is excluded from X-Arc-Loaded, prefetch skips 5xx caching and backslash URLs, and render observer stays stable across re-renders", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    let prefetchCalls = 0;
+    let observerCount = 0;
+
+    class CountingObserver {
+      constructor() {
+        observerCount++;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    const origIO = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+    Object.assign(globalThis, { IntersectionObserver: CountingObserver });
+
+    try {
+      function Root() {
+        const [n, setN] = useState(0);
+        const prefetch = usePrefetch();
+        return (
+          <div>
+            <button data-testid="rerender" onClick={() => setN((v) => v + 1)}>{n}</button>
+            <Link data-testid="go-settings" to="/projects/999/settings">Settings</Link>
+            <Link data-testid="go-flaky" to="/flaky" prefetch="render">Flaky</Link>
+            <button data-testid="pf-backslash" onClick={() => prefetch("/\\evil.example")}>BS</button>
+            <button data-testid="pf-flaky" onClick={() => prefetch("/flaky")}>PF Flaky</button>
+            <Outlet />
+          </div>
+        );
+      }
+
+      const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        seenHeaders.push(headers);
+        if (url === "/flaky") {
+          prefetchCalls++;
+          if (prefetchCalls === 1) {
+            return new Response(
+              JSON.stringify({ kind: "error", error: { status: 500, message: "transient" } }),
+              { status: 500, headers: { "Content-Type": "application/x-ndjson" } }
+            );
+          }
+          return ndjson({ kind: "init", url: "/flaky", chain: ["root", "flaky"], matches: [{ id: "flaky", data: {} }] });
+        }
+        return ndjson({
+          kind: "init",
+          url,
+          chain: ["root", "project", "settings"],
+          layoutKeys: { root: "", project: "id=999" },
+          matches: [
+            { id: "project", data: { id: "999" } },
+            { id: "settings", data: {} },
+          ],
+        });
+      }) as typeof fetch;
+
+      const app = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: Root,
+            project: { component: () => <Outlet />, error: () => <span data-testid="proj-err">403</span> },
+            tasks: () => null,
+            settings: () => <span data-testid="settings-ok">ok</span>,
+            flaky: () => <span data-testid="flaky-ok">recovered</span>,
+          })}
+          initialPayload={{
+            url: "/projects/999/tasks",
+            chain: ["root", "project", "tasks"],
+            layoutKeys: { root: "", project: "id=999" },
+            matches: [{ id: "root", data: {} }],
+            error: { status: 403, message: "forbidden", route: "project" },
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+
+      // 1. Parent re-renders must NOT recreate IntersectionObserver for <Link prefetch="render">
+      expect(observerCount).toBe(1);
+      await app.click("rerender");
+      await app.click("rerender");
+      expect(observerCount).toBe(1);
+
+      // 2. Backslash protocol-relative URL is blocked from prefetching
+      await app.click("pf-backslash");
+      expect(seenHeaders.length).toBe(0);
+
+      // 3. Soft nav after failed layout "project" sends ONLY X-Arc-Loaded: root (never project:id=999)
+      await app.click("go-settings");
+      expect(seenHeaders[0]["X-Arc-Loaded"]).toBe("root");
+      expect(app.text("settings-ok")).toBe("ok");
+
+      // 4. Prefetch returning 500 is NOT cached -> clicking /flaky retries and succeeds
+      await app.click("pf-flaky");
+      await flush();
+      expect(prefetchCalls).toBe(1);
+      await app.click("go-flaky");
+      expect(prefetchCalls).toBe(2);
+      expect(app.text("flaky-ok")).toBe("recovered");
+
+      await app.unmount();
+    } finally {
+      Object.assign(globalThis, { IntersectionObserver: origIO });
+    }
   });
 });

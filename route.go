@@ -261,12 +261,13 @@ type panicError struct {
 
 func (e *panicError) Error() string { return fmt.Sprintf("panic: %v", e.value) }
 
-func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry) (chainResult, error) {
+func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry, stream *deferStream) (chainResult, error) {
 	chain := leaf.chain()
 	results := make([]matchPayload, len(chain))
 	errs := make([]error, len(chain))
 	durations := make([]time.Duration, len(chain))
 	bags := make([]*responseBag, len(chain))
+	routeCancels := make([]context.CancelFunc, len(chain))
 	chainIDs := make([]string, len(chain))
 	layoutKeys := make(map[string]string)
 	skipped := make([]bool, len(chain))
@@ -295,11 +296,16 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			bag.cache = &copied
 		}
 		bags[i] = bag
+		routeCtx, routeCancel := context.WithCancel(ctx)
+		routeCancels[i] = routeCancel
 		wg.Add(1)
-		go func(idx int, nd *Route, b *responseBag) {
+		go func(idx int, nd *Route, b *responseBag, rctx context.Context) {
 			defer wg.Done()
 			start := time.Now()
-			nodeCtx := withResponseBag(context.WithValue(ctx, routeKey{}, nd.ID), b)
+			nodeCtx := context.WithValue(rctx, routeKey{}, nd.ID)
+			nodeCtx = context.WithValue(nodeCtx, routeIdxKey{}, idx)
+			nodeCtx = context.WithValue(nodeCtx, routeCancelCtxKey{}, rctx)
+			nodeCtx = withResponseBag(nodeCtx, b)
 			var finish func(error)
 			if a.hooks.OnLoader != nil {
 				var nextCtx context.Context
@@ -332,15 +338,32 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 				return
 			}
 			results[idx] = matchPayload{ID: nd.ID, Data: data}
-		}(i, node, bag)
+		}(i, node, bag, routeCtx)
 	}
 	wg.Wait()
 
+	cancelFrom := func(start int) {
+		if stream != nil {
+			stream.setMaxRouteIdx(start - 1)
+		}
+		for j := start; j < len(routeCancels); j++ {
+			if routeCancels[j] != nil {
+				routeCancels[j]()
+			}
+		}
+	}
+
 	buildPartial := func(limit int, includeLimitBag bool) chainResult {
+		partialKeys := make(map[string]string)
+		for i := 0; i < limit; i++ {
+			if chain[i].IsLayout {
+				partialKeys[chain[i].ID] = layoutKeys[chain[i].ID]
+			}
+		}
 		res := chainResult{
 			matches:    make([]matchPayload, 0, limit),
 			chainIDs:   chainIDs,
-			layoutKeys: layoutKeys,
+			layoutKeys: partialKeys,
 			params:     pathParams(r, leaf.Pattern),
 			timingMS:   make(map[string]float64, limit),
 			heads:      make(map[string]Head),
@@ -370,6 +393,7 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		if err == nil {
 			continue
 		}
+		cancelFrom(i)
 		var redir *RedirectError
 		if errors.As(err, &redir) {
 			return chainResult{response: mergeResponseBags(bags[:i+1])}, redir

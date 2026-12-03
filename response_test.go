@@ -207,3 +207,52 @@ func TestActionSetAndDeleteCookiePropagatesToSameRoundTripRevalidation(t *testin
 		t.Fatalf("no-JS login: expected session=grace cookie, got %+v", cookies)
 	}
 }
+
+func TestActionCookiePathScopingAndSessionRotationDedup(t *testing.T) {
+	var seenCookies []string
+	app := arc.New()
+	arc.Page(app, "/admin/panel", "admin", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		seenCookies = nil
+		for _, c := range r.Cookies() {
+			seenCookies = append(seenCookies, c.Name+"="+c.Value)
+		}
+		return struct{}{}, nil
+	})
+	arc.Page(app, "/administrator", "administrator", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		seenCookies = nil
+		for _, c := range r.Cookies() {
+			seenCookies = append(seenCookies, c.Name+"="+c.Value)
+		}
+		return struct{}{}, nil
+	})
+	arc.Action(app, "session.rotate", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "new-tok", Path: "/"})
+		arc.SetCookie(ctx, &http.Cookie{Name: "admin_only", Value: "yes", Path: "/admin"})
+		return struct{}{}, nil
+	})
+
+	// 1. Revalidating /admin/panel sees single rotated session cookie + admin_only cookie.
+	req := httptest.NewRequest("POST", "http://example.com/_arc/action/session.rotate", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-ndjson")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("X-Arc-Route", "/admin/panel")
+	req.AddCookie(&http.Cookie{Name: "session", Value: "old-tok"})
+	app.Handler().ServeHTTP(httptest.NewRecorder(), req)
+	if got := strings.Join(seenCookies, ","); got != "session=new-tok,admin_only=yes" {
+		t.Fatalf("/admin/panel cookies = %q, want session=new-tok,admin_only=yes", got)
+	}
+
+	// 2. Revalidating /administrator must NOT receive Path=/admin cookie.
+	req2 := httptest.NewRequest("POST", "http://example.com/_arc/action/session.rotate", strings.NewReader(`{}`))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Accept", "application/x-ndjson")
+	req2.Header.Set("Sec-Fetch-Site", "same-origin")
+	req2.Header.Set("X-Arc-Route", "/administrator")
+	req2.AddCookie(&http.Cookie{Name: "session", Value: "old-tok"})
+	app.Handler().ServeHTTP(httptest.NewRecorder(), req2)
+	if got := strings.Join(seenCookies, ","); got != "session=new-tok" {
+		t.Fatalf("/administrator cookies = %q, want session=new-tok", got)
+	}
+}
