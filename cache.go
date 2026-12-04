@@ -1,7 +1,6 @@
 package arc
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -26,20 +25,6 @@ func Cache(cc CacheControl) RouteOption {
 		copied := cc
 		c.cache = &copied
 	}
-}
-
-// SetCacheControl sets the Cache-Control policy for the current loader response.
-// It overrides any static arc.Cache option on the same route, and merges with
-// sibling routes in the chain using the most restrictive policy.
-func SetCacheControl(ctx context.Context, cc CacheControl) {
-	bag := responseBagFromContext(ctx)
-	if bag == nil {
-		return
-	}
-	copied := cc
-	bag.mu.Lock()
-	bag.cache = &copied
-	bag.mu.Unlock()
 }
 
 // formatMergedCacheControl combines per-route policies deterministically:

@@ -48,7 +48,7 @@ type Route struct {
 	Pattern    string
 	IsLayout   bool
 	parent     *Route
-	loader     func(ctx context.Context, r *http.Request) (any, error)
+	loader     func(ctx context.Context, w *Responder, r *http.Request) (any, error)
 	meta       func(data any) Head
 	middleware []func(http.Handler) http.Handler
 	cache      *CacheControl
@@ -124,12 +124,12 @@ func Meta[T any](fn func(T) Head) RouteOption {
 }
 
 // Layout registers a non-leaf layout segment that wraps child routes.
-func Layout[T any](app *App, pattern, id string, loader func(context.Context, *http.Request) (T, error), opts ...RouteOption) *Route {
+func Layout[T any](app *App, pattern, id string, loader func(context.Context, *Responder, *http.Request) (T, error), opts ...RouteOption) *Route {
 	return registerRoute(app, pattern, id, true, loader, opts...)
 }
 
 // Page registers a leaf page route on the application's ServeMux.
-func Page[T any](app *App, pattern, id string, loader func(context.Context, *http.Request) (T, error), opts ...RouteOption) *Route {
+func Page[T any](app *App, pattern, id string, loader func(context.Context, *Responder, *http.Request) (T, error), opts ...RouteOption) *Route {
 	rt := registerRoute(app, pattern, id, false, loader, opts...)
 	app.mux.Handle("GET "+pattern, app.pageHandler(rt, http.StatusOK))
 	app.pageMux.Handle("GET "+pattern, app.revalHandler(rt))
@@ -139,7 +139,7 @@ func Page[T any](app *App, pattern, id string, loader func(context.Context, *htt
 // NotFoundPage registers a fallback page rendered with HTTP 404 when no
 // registered route matches a GET or HEAD request. Register the home page with
 // "/{$}" so unmatched paths reach the not-found page.
-func NotFoundPage[T any](app *App, id string, loader func(context.Context, *http.Request) (T, error), opts ...RouteOption) *Route {
+func NotFoundPage[T any](app *App, id string, loader func(context.Context, *Responder, *http.Request) (T, error), opts ...RouteOption) *Route {
 	if app.notFoundRoute != nil {
 		panic("arc: duplicate not found page")
 	}
@@ -148,7 +148,7 @@ func NotFoundPage[T any](app *App, id string, loader func(context.Context, *http
 	return rt
 }
 
-func registerRoute[T any](app *App, pattern, id string, isLayout bool, loader func(context.Context, *http.Request) (T, error), opts ...RouteOption) *Route {
+func registerRoute[T any](app *App, pattern, id string, isLayout bool, loader func(context.Context, *Responder, *http.Request) (T, error), opts ...RouteOption) *Route {
 	if id == "" {
 		panic("arc: route id must not be empty")
 	}
@@ -160,12 +160,12 @@ func registerRoute[T any](app *App, pattern, id string, isLayout bool, loader fu
 		opt(&cfg)
 	}
 
-	wrappedLoader := func(ctx context.Context, r *http.Request) (any, error) {
+	wrappedLoader := func(ctx context.Context, w *Responder, r *http.Request) (any, error) {
 		if loader == nil {
 			var zero T
 			return zero, nil
 		}
-		return loader(ctx, r)
+		return loader(ctx, w, r)
 	}
 
 	rt := &Route{
@@ -199,7 +199,7 @@ type chainResult struct {
 	timingMS   map[string]float64
 	// heads holds the metadata of each executed route that has arc.Meta.
 	heads    map[string]Head
-	response *responseBag
+	response *Responder
 }
 
 type loadedEntry struct {
@@ -266,7 +266,7 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 	results := make([]matchPayload, len(chain))
 	errs := make([]error, len(chain))
 	durations := make([]time.Duration, len(chain))
-	bags := make([]*responseBag, len(chain))
+	responders := make([]*Responder, len(chain))
 	routeCancels := make([]context.CancelFunc, len(chain))
 	chainIDs := make([]string, len(chain))
 	layoutKeys := make(map[string]string)
@@ -286,26 +286,25 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		if skipped[i] {
 			if node.cache != nil {
 				copied := *node.cache
-				bags[i] = &responseBag{cache: &copied}
+				responders[i] = &Responder{cache: &copied}
 			}
 			continue
 		}
-		bag := newResponseBag()
+		resp := newResponder()
 		if node.cache != nil {
 			copied := *node.cache
-			bag.cache = &copied
+			resp.cache = &copied
 		}
-		bags[i] = bag
+		responders[i] = resp
 		routeCtx, routeCancel := context.WithCancel(ctx)
 		routeCancels[i] = routeCancel
 		wg.Add(1)
-		go func(idx int, nd *Route, b *responseBag, rctx context.Context) {
+		go func(idx int, nd *Route, w *Responder, rctx context.Context) {
 			defer wg.Done()
 			start := time.Now()
 			nodeCtx := context.WithValue(rctx, routeKey{}, nd.ID)
 			nodeCtx = context.WithValue(nodeCtx, routeIdxKey{}, idx)
 			nodeCtx = context.WithValue(nodeCtx, routeCancelCtxKey{}, rctx)
-			nodeCtx = withResponseBag(nodeCtx, b)
 			var finish func(error)
 			if a.hooks.OnLoader != nil {
 				var nextCtx context.Context
@@ -331,14 +330,14 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 					finish(hookErr)
 				}
 			}()
-			data, err := nd.loader(nodeCtx, r)
+			data, err := nd.loader(nodeCtx, w, r)
 			if err != nil {
 				errs[idx] = err
 				hookErr = err
 				return
 			}
 			results[idx] = matchPayload{ID: nd.ID, Data: data}
-		}(i, node, bag, routeCtx)
+		}(i, node, resp, routeCtx)
 	}
 	wg.Wait()
 
@@ -353,7 +352,7 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		}
 	}
 
-	buildPartial := func(limit int, includeLimitBag bool) chainResult {
+	buildPartial := func(limit int, includeLimitResponder bool) chainResult {
 		partialKeys := make(map[string]string)
 		for i := 0; i < limit; i++ {
 			if chain[i].IsLayout {
@@ -368,11 +367,11 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			timingMS:   make(map[string]float64, limit),
 			heads:      make(map[string]Head),
 		}
-		bagLimit := limit
-		if includeLimitBag && limit < len(bags) {
-			bagLimit = limit + 1
+		respLimit := limit
+		if includeLimitResponder && limit < len(responders) {
+			respLimit = limit + 1
 		}
-		res.response = mergeResponseBags(bags[:bagLimit])
+		res.response = mergeResponders(responders[:respLimit])
 		for i := 0; i < limit; i++ {
 			if skipped[i] {
 				continue
@@ -396,7 +395,7 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		cancelFrom(i)
 		var redir *RedirectError
 		if errors.As(err, &redir) {
-			return chainResult{response: mergeResponseBags(bags[:i+1])}, redir
+			return chainResult{response: mergeResponders(responders[:i+1])}, redir
 		}
 		var statusErr *StatusError
 		isStatusErr := errors.As(err, &statusErr)

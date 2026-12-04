@@ -11,7 +11,7 @@ type CreateTaskOutput struct {
     ID string `json:"id"`
 }
 
-arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
+arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
     if strings.TrimSpace(in.Title) == "" {
         return CreateTaskOutput{}, arc.ActionError("title is required")
     }
@@ -47,7 +47,7 @@ Return `arc.ActionFieldErrors("validation failed", map[string]string{"title": "t
 
 ## Cookies, Headers, and Action Middleware
 
-Actions can call `arc.SetCookie(ctx, cookie)` and `arc.SetHeader(ctx, key, value)` to set or clear session cookies on login/logout. Cookies set or deleted by an action are propagated into the same-round-trip revalidation request so loaders immediately see the updated session state.
+Actions receive `w *arc.Responder` and can call `w.SetCookie(cookie)` and `w.SetHeader(key, value)` to set or clear session cookies on login/logout. Cookies set or deleted by an action are propagated into the same-round-trip revalidation request so loaders immediately see the updated session state.
 
 Attach middleware globally with `arc.WithActionMiddleware(mw...)` or per action with `arc.ActionUse(mw...)`.
 

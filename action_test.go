@@ -27,7 +27,7 @@ type createTaskOut struct {
 
 func TestActionCSRFProtectionAndBodyLimitAndUnknownAction(t *testing.T) {
 	app := arc.New(arc.WithMaxActionBytes(32))
-	arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in createTaskIn) (createTaskOut, error) {
+	arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *http.Request, in createTaskIn) (createTaskOut, error) {
 		return createTaskOut{ID: "t-1"}, nil
 	})
 
@@ -66,10 +66,10 @@ func TestActionSingleRoundTripRevalidationAndFormFallback(t *testing.T) {
 	items := []string{"Initial"}
 
 	app := arc.New()
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{User: "Yaroslav"}, nil
 	})
-	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		mu.Lock()
 		copied := append([]string(nil), items...)
 		mu.Unlock()
@@ -82,7 +82,7 @@ func TestActionSingleRoundTripRevalidationAndFormFallback(t *testing.T) {
 		}, nil
 	}, arc.Parent(root))
 
-	arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in createTaskIn) (createTaskOut, error) {
+	arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *http.Request, in createTaskIn) (createTaskOut, error) {
 		mu.Lock()
 		items = append(items, in.Title)
 		mu.Unlock()
@@ -131,7 +131,7 @@ func TestActionSingleRoundTripRevalidationAndFormFallback(t *testing.T) {
 
 func TestActionRejectsOpenRedirect(t *testing.T) {
 	app := arc.New()
-	arc.Action(app, "evil.redir", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "evil.redir", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		return struct{}{}, arc.Redirect("https://evil.example/phish", http.StatusSeeOther)
 	})
 
@@ -148,10 +148,10 @@ func TestActionRejectsOpenRedirect(t *testing.T) {
 
 func TestActionDistinguishesUserErrorFromInternalError(t *testing.T) {
 	app := arc.New()
-	arc.Action(app, "err.user", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "err.user", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		return struct{}{}, arc.ActionError("title is required")
 	})
-	arc.Action(app, "err.internal", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "err.internal", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		return struct{}{}, context.DeadlineExceeded
 	})
 
@@ -180,7 +180,7 @@ func TestActionDistinguishesUserErrorFromInternalError(t *testing.T) {
 
 func TestActionFieldErrorsEmitsStructured422AndOmitsFieldsForPlainActionError(t *testing.T) {
 	app := arc.New()
-	arc.Action(app, "posts.create", func(ctx context.Context, r *http.Request, in struct {
+	arc.Action(app, "posts.create", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct {
 		Title string `json:"title"`
 		Email string `json:"email"`
 	}) (struct{}, error) {
@@ -244,7 +244,7 @@ func TestActionMultipartFileUploadDecodesFilesAndEnforcesSecurityLimits(t *testi
 	}
 
 	app := arc.New(arc.WithMaxActionBytes(4096))
-	arc.Action(app, "files.upload", func(ctx context.Context, r *http.Request, in uploadIn) (uploadOut, error) {
+	arc.Action(app, "files.upload", func(ctx context.Context, w *arc.Responder, r *http.Request, in uploadIn) (uploadOut, error) {
 		out := uploadOut{Title: in.Title}
 		if in.Avatar != nil {
 			out.AvatarName = in.Avatar.Filename

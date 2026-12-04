@@ -17,7 +17,7 @@ type TasksData struct {
 
 arc.Page(app, "/projects/{id}/tasks", "tasks", loadTasks)
 
-func loadTasks(ctx context.Context, r *http.Request) (TasksData, error) {
+func loadTasks(ctx context.Context, w *arc.Responder, r *http.Request) (TasksData, error) {
     id := r.PathValue("id")
     return TasksData{
         Tasks: store.List(id),

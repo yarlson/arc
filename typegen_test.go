@@ -38,10 +38,10 @@ type tgPageData struct {
 
 func TestWriteTypesEmitsRoutesActionsDeferAndRecursiveStructs(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/tg", "tg", func(ctx context.Context, r *http.Request) (tgPageData, error) {
+	arc.Page(app, "/tg", "tg", func(ctx context.Context, w *arc.Responder, r *http.Request) (tgPageData, error) {
 		return tgPageData{}, nil
 	})
-	arc.Action(app, "tg.save", func(ctx context.Context, r *http.Request, in createTaskIn) (createTaskOut, error) {
+	arc.Action(app, "tg.save", func(ctx context.Context, w *arc.Responder, r *http.Request, in createTaskIn) (createTaskOut, error) {
 		return createTaskOut{}, nil
 	})
 
@@ -77,7 +77,7 @@ func TestWriteTypesEmitsRoutesActionsDeferAndRecursiveStructs(t *testing.T) {
 
 func TestWriteTypesEmitsRouteParamsAndPagePaths(t *testing.T) {
 	app := arc.New()
-	noData := func(ctx context.Context, r *http.Request) (struct{}, error) { return struct{}{}, nil }
+	noData := func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) { return struct{}{}, nil }
 	root := arc.Layout(app, "/", "root", noData)
 	arc.Page(app, "/{$}", "home", noData, arc.Parent(root))
 	proj := arc.Layout(app, "/projects/{id}", "project", noData, arc.Parent(root))
@@ -110,7 +110,7 @@ type ArcPath struct {
 
 func TestWriteTypesRenamesGoTypesThatCollideWithFrameworkNames(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/p", "p", func(ctx context.Context, r *http.Request) (ArcPath, error) {
+	arc.Page(app, "/p", "p", func(ctx context.Context, w *arc.Responder, r *http.Request) (ArcPath, error) {
 		return ArcPath{}, nil
 	})
 	var buf bytes.Buffer
@@ -137,9 +137,9 @@ func TestWriteTypesGivesEveryGoTypeItsOwnName(t *testing.T) {
 		app := arc.New()
 		for _, id := range order {
 			if id == "a" {
-				arc.Page(app, "/a", "a", func(ctx context.Context, r *http.Request) (ArcPath, error) { return ArcPath{}, nil })
+				arc.Page(app, "/a", "a", func(ctx context.Context, w *arc.Responder, r *http.Request) (ArcPath, error) { return ArcPath{}, nil })
 			} else {
-				arc.Page(app, "/b", "b", func(ctx context.Context, r *http.Request) (ArcPath2, error) { return ArcPath2{}, nil })
+				arc.Page(app, "/b", "b", func(ctx context.Context, w *arc.Responder, r *http.Request) (ArcPath2, error) { return ArcPath2{}, nil })
 			}
 		}
 		var buf bytes.Buffer
@@ -170,7 +170,7 @@ func TestWriteTypesMapsMultipartFileHeadersToFileTypes(t *testing.T) {
 		Attachments []*multipart.FileHeader `json:"attachments"`
 	}
 	app := arc.New()
-	arc.Action(app, "files.upload", func(ctx context.Context, r *http.Request, in uploadInput) (struct{}, error) {
+	arc.Action(app, "files.upload", func(ctx context.Context, w *arc.Responder, r *http.Request, in uploadInput) (struct{}, error) {
 		return struct{}{}, nil
 	})
 

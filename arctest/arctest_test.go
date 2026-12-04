@@ -20,10 +20,10 @@ type projectPage struct {
 }
 
 func TestRunLoaderCollectsDataDefersHeadersAndCookies(t *testing.T) {
-	loader := func(ctx context.Context, r *http.Request) (projectPage, error) {
-		arc.SetHeader(ctx, "X-Test", "ok")
-		arc.SetCookie(ctx, &http.Cookie{Name: "theme", Value: "dark", Path: "/"})
-		arc.SetCacheControl(ctx, arc.CacheControl{Public: true, MaxAge: 30 * time.Second})
+	loader := func(ctx context.Context, w *arc.Responder, r *http.Request) (projectPage, error) {
+		w.SetHeader("X-Test", "ok")
+		w.SetCookie(&http.Cookie{Name: "theme", Value: "dark", Path: "/"})
+		w.SetCacheControl(arc.CacheControl{Public: true, MaxAge: 30 * time.Second})
 		return projectPage{
 			ID: r.PathValue("id"),
 			Stats: arc.Async(ctx, func(ctx context.Context) (string, error) {
@@ -58,7 +58,7 @@ func TestRunLoaderCollectsDataDefersHeadersAndCookies(t *testing.T) {
 }
 
 func TestRunLoaderReturnsLoaderError(t *testing.T) {
-	loader := func(ctx context.Context, r *http.Request) (struct{}, error) {
+	loader := func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, arc.NotFound("item missing")
 	}
 
@@ -68,7 +68,7 @@ func TestRunLoaderReturnsLoaderError(t *testing.T) {
 		t.Fatalf("expected 404 StatusError, got %v", res.Err)
 	}
 
-	panicRes := arctest.RunLoader(t, func(ctx context.Context, r *http.Request) (struct{}, error) {
+	panicRes := arctest.RunLoader(t, func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		panic("boom")
 	}, nil)
 	if panicRes.Err == nil || !strings.Contains(panicRes.Err.Error(), "panic: boom") {

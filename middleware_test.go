@@ -38,14 +38,14 @@ func TestRouteMiddlewareRunsSequentiallyAndBlocksChildLoadersOnAuthFailure(t *te
 	}
 
 	app := arc.New()
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
-	protected := arc.Layout(app, "/admin", "admin", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	protected := arc.Layout(app, "/admin", "admin", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Parent(root), arc.Use(requireAuth))
 
-	arc.Page(app, "/admin/secrets", "secrets", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.Page(app, "/admin/secrets", "secrets", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		childLoaderCalls.Add(1)
 		user, _ := ctx.Value(ctxUserKey{}).(string)
 		return map[string]string{"user": user}, nil
@@ -121,17 +121,17 @@ func TestActionMiddlewareAndRevalidationAuthRevoke(t *testing.T) {
 	}
 
 	app := arc.New(arc.WithActionMiddleware(appMW))
-	arc.Page(app, "/dashboard", "dashboard", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/dashboard", "dashboard", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Use(requireSession))
 
-	arc.Action(app, "secret.mutate", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "secret.mutate", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		handlerCalls.Add(1)
 		return struct{}{}, nil
 	}, arc.ActionUse(requireHeader))
 
-	arc.Action(app, "auth.logout", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+	arc.Action(app, "auth.logout", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
+		w.SetCookie(&http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
 		return struct{}{}, nil
 	})
 
@@ -228,19 +228,19 @@ func TestMiddlewareWrappedWriterNotModifiedOpenRedirectAndRevalError(t *testing.
 	}
 
 	app := arc.New()
-	arc.Page(app, "/metrics", "metrics", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.Page(app, "/metrics", "metrics", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		return map[string]string{"ok": "1"}, nil
 	}, arc.Use(metricsMW))
-	arc.Page(app, "/etag", "etag", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/etag", "etag", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Use(notModifiedMW))
-	arc.Page(app, "/evil", "evil", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/evil", "evil", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Use(evilRedirectMW))
-	arc.Page(app, "/locked", "locked", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/locked", "locked", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Use(forbidMW))
-	arc.Action(app, "revoke", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "revoke", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		return struct{}{}, nil
 	})
 

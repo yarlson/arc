@@ -17,8 +17,8 @@ When a request hits `/projects/42/tasks`:
 
 1. Route middleware (`arc.Use`) runs sequentially from root to leaf before any loader starts.
 2. Go runs `loadRoot`, `loadProject`, and `loadTasks` in parallel goroutines.
-3. Each loader receives the request `context.Context` and `*http.Request` (with `r.PathValue("id")` populated by `http.ServeMux`).
-4. Loaders can emit headers, cookies, and cache policies via `arc.SetHeader`, `arc.AddHeader`, `arc.SetCookie`, and `arc.SetCacheControl`; `arc` collects them per loader and merges them deterministically from root to leaf.
+3. Each loader receives `(ctx context.Context, w *arc.Responder, r *http.Request)` (with `r.PathValue("id")` populated by `http.ServeMux`).
+4. Loaders emit headers, cookies, and cache policies via their own `*arc.Responder` (`w.SetHeader`, `w.AddHeader`, `w.SetCookie`, `w.SetCacheControl`); `arc` merges them deterministically from root to leaf.
 5. Explicit status errors (`arc.NotFound`, `arc.Forbidden`, `arc.Error`) preserve succeeded parent layouts and render inside route error boundaries. Unexpected errors and panics are logged and return HTTP 500 without leaking details in production; in [dev mode](dev-tools.md), the response carries the message and stack trace for the error overlay.
 
 ## Route Middleware
@@ -37,17 +37,20 @@ Middleware on a layout applies to all descendant pages and runs sequentially (`r
 
 ## Response Headers, Cookies, and Caching
 
-Because route loaders run in parallel, never write to `http.ResponseWriter` directly. Use context helpers instead:
+Because route loaders run in parallel, each loader receives its own `*arc.Responder` instead of a shared `http.ResponseWriter`:
 
 ```go
-arc.SetHeader(ctx, "X-Region", "eu-central-1")
-arc.AddHeader(ctx, "X-Trace", "post")
-arc.SetCookie(ctx, &http.Cookie{Name: "theme", Value: "dark", Path: "/"})
-arc.SetCacheControl(ctx, arc.CacheControl{
-    Public:               true,
-    MaxAge:               30 * time.Second,
-    StaleWhileRevalidate: 60 * time.Second,
-})
+func loadPost(ctx context.Context, w *arc.Responder, r *http.Request) (PostData, error) {
+    w.SetHeader("X-Region", "eu-central-1")
+    w.AddHeader("X-Trace", "post")
+    w.SetCookie(&http.Cookie{Name: "theme", Value: "dark", Path: "/"})
+    w.SetCacheControl(arc.CacheControl{
+        Public:               true,
+        MaxAge:               30 * time.Second,
+        StaleWhileRevalidate: 60 * time.Second,
+    })
+    return post, nil
+}
 ```
 
 You can also set a static route cache policy with `arc.Cache(arc.CacheControl{...})`. Across a route chain:

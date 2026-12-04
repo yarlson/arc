@@ -39,17 +39,17 @@ func TestInitialGetRendersDynamicHeadAndStreamsDeferredGoroutines(t *testing.T) 
 	gate := make(chan struct{})
 	app := arc.New(arc.WithEntry("/assets/main.js", "/assets/main.css"))
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{User: "Yaroslav"}, nil
 	}, arc.Meta(func(d rootData) arc.Head {
 		return arc.Head{Title: "Arc"}
 	}))
 
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (projectData, error) {
 		return projectData{ProjectID: r.PathValue("id")}, nil
 	}, arc.Parent(root))
 
-	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (tasksData, error) {
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (tasksData, error) {
 		return tasksData{
 			Title: "Sprint </script><script>alert(1)</script>\u2028",
 			Stats: arc.Async(ctx, func(ctx context.Context) (statsData, error) {
@@ -105,15 +105,15 @@ func TestSoftNavSkipsAlreadyLoadedParentLayouts(t *testing.T) {
 	var rootRuns, projRuns, settingsRuns atomic.Int32
 	app := arc.New()
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		rootRuns.Add(1)
 		return rootData{User: "Yaroslav"}, nil
 	})
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (projectData, error) {
 		projRuns.Add(1)
 		return projectData{ProjectID: r.PathValue("id")}, nil
 	}, arc.Parent(root))
-	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, r *http.Request) (settingsData, error) {
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
 		settingsRuns.Add(1)
 		return settingsData{Region: "eu-central-1"}, nil
 	}, arc.Parent(proj))
@@ -153,7 +153,7 @@ func TestClientDisconnectCancelsDeferredGoroutines(t *testing.T) {
 	canceled := make(chan struct{})
 
 	app := arc.New()
-	arc.Page(app, "/slow", "slow", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/slow", "slow", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"slow": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				close(started)
@@ -183,7 +183,7 @@ func TestClientDisconnectCancelsDeferredGoroutines(t *testing.T) {
 
 func TestLoaderRedirectWorksForBothHTMLAndNDJSON(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/private", "private", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/private", "private", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, arc.Redirect("/login", http.StatusFound)
 	})
 
@@ -207,7 +207,7 @@ func TestLoaderRedirectWorksForBothHTMLAndNDJSON(t *testing.T) {
 
 func TestLoaderPanicRecoversWithoutCrashingOrLeaking(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		panic("sensitive internal stack")
 	})
 
@@ -225,10 +225,10 @@ func TestLoaderPanicRecoversWithoutCrashingOrLeaking(t *testing.T) {
 
 func TestLoaderRejectsOpenRedirectAndNeverSkipsLeafRoute(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/evil", "evil", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/evil", "evil", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, arc.Redirect("https://evil.example/phish", http.StatusFound)
 	})
-	arc.Page(app, "/leaf", "leaf", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.Page(app, "/leaf", "leaf", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		return map[string]string{"ok": "yes"}, nil
 	})
 
@@ -255,19 +255,19 @@ func TestParamAwareIntermediateLayoutReuse(t *testing.T) {
 	var rootRuns, projRuns, tasksRuns, settingsRuns atomic.Int32
 	app := arc.New()
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		rootRuns.Add(1)
 		return rootData{User: "Yaroslav"}, nil
 	})
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (projectData, error) {
 		projRuns.Add(1)
 		return projectData{ProjectID: r.PathValue("id")}, nil
 	}, arc.Parent(root))
-	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		tasksRuns.Add(1)
 		return map[string]string{"view": "tasks", "id": r.PathValue("id")}, nil
 	}, arc.Parent(proj))
-	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, r *http.Request) (settingsData, error) {
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
 		settingsRuns.Add(1)
 		return settingsData{Region: "eu-central-1"}, nil
 	}, arc.Parent(proj))

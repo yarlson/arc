@@ -10,7 +10,7 @@ type TasksData struct {
     Stats arc.Defer[Stats] `json:"stats"`
 }
 
-func loadTasks(ctx context.Context, r *http.Request) (TasksData, error) {
+func loadTasks(ctx context.Context, w *arc.Responder, r *http.Request) (TasksData, error) {
     tasks, err := db.ListTasks(ctx)
     if err != nil {
         return TasksData{}, err

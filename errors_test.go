@@ -17,14 +17,14 @@ import (
 
 func TestStatusErrorPreservesParentLayoutInHTMLAndNDJSON(t *testing.T) {
 	app := arc.New(arc.WithEntry("/assets/main.js"))
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
-		arc.SetHeader(ctx, "X-Layout", "root")
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
+		w.SetHeader("X-Layout", "root")
 		return rootData{User: "Yaroslav"}, nil
 	}, arc.Meta(func(d rootData) arc.Head {
 		return arc.Head{Title: "My Site"}
 	}))
 
-	arc.Page(app, "/posts/{id}", "post", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/posts/{id}", "post", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		if r.PathValue("id") == "secret" {
 			return struct{}{}, arc.Forbidden("members only")
 		}
@@ -98,10 +98,10 @@ func TestProductionUnexpected500MountsShellWhenAssetsConfiguredWithoutLeaking(t 
 		arc.WithEntry("/assets/main.js"),
 		arc.WithLogger(slog.New(slog.DiscardHandler)),
 	)
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{User: "Yaroslav"}, nil
 	})
-	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, errors.New("db password leaked")
 	}, arc.Parent(root))
 
@@ -127,16 +127,16 @@ func TestNotFoundPageRenders404InsideLayoutWithoutAffectingAssetsOrMethods(t *te
 		"assets/main.js": &fstest.MapFile{Data: []byte(`console.log("ok")`)},
 	}
 	app := arc.New(arc.WithAssets(dist))
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{User: "Yaroslav"}, nil
 	})
-	arc.Page(app, "/{$}", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Parent(root))
-	arc.NotFoundPage(app, "notFound", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.NotFoundPage(app, "notFound", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		return map[string]string{"path": r.URL.Path}, nil
 	}, arc.Parent(root))
-	arc.Action(app, "ping", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "ping", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		return struct{}{}, nil
 	})
 
@@ -199,20 +199,20 @@ func TestFailedParentCancelsChildAsyncAndExcludesFailedLayoutKey(t *testing.T) {
 	childCanceled := make(chan struct{})
 	app := arc.New(arc.WithEntry("/assets/main.js"), arc.WithLogger(slog.New(slog.DiscardHandler)))
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"banner": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				return "parent-banner", nil
 			}),
 		}, nil
 	})
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		if r.PathValue("id") == "forbidden" {
 			return struct{}{}, arc.Forbidden("no access")
 		}
 		return struct{}{}, nil
 	}, arc.Parent(root))
-	arc.Page(app, "/projects/{id}/secret", "secret", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/projects/{id}/secret", "secret", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"secret": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				<-ctx.Done()
@@ -261,13 +261,13 @@ func TestErrorClampingAndActionRevalidationStatusError(t *testing.T) {
 
 	deleted := false
 	app := arc.New()
-	arc.Page(app, "/items/{id}", "item", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/items/{id}", "item", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		if deleted {
 			return struct{}{}, arc.NotFound("item deleted")
 		}
 		return struct{}{}, nil
 	})
-	arc.Action(app, "items.delete", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "items.delete", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		deleted = true
 		return struct{}{}, nil
 	})

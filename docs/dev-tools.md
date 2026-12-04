@@ -129,7 +129,7 @@ Source locations open in your editor through Vite's `/__open-in-editor` endpoint
 
 ## Testing Loaders and NDJSON Streams (`arctest`)
 
-Use the stdlib-only `github.com/yarlson/arc/arctest` package to unit-test loaders that call `arc.Async`, `arc.SetCookie`, or `arc.SetCacheControl`, and to assert on NDJSON responses from `httptest.ResponseRecorder`:
+Use the stdlib-only `github.com/yarlson/arc/arctest` package to unit-test loaders that call `arc.Async` or mutate `w *arc.Responder` (`w.SetCookie`, `w.SetHeader`, `w.SetCacheControl`), and to assert on NDJSON responses from `httptest.ResponseRecorder`:
 
 ```go
 req := httptest.NewRequest("GET", "/projects/42/tasks", nil)

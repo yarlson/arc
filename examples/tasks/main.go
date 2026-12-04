@@ -135,22 +135,22 @@ func newApp() *arc.App {
 
 	app := arc.New(opts...)
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (RootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (RootData, error) {
 		return RootData{User: "Yaroslav", Projects: projects}, nil
 	}, arc.Meta(func(d RootData) arc.Head {
 		return arc.Head{Title: "Arc Tasks"}
 	}))
 
-	arc.Page(app, "/{$}", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, arc.Redirect("/projects/demo/tasks", http.StatusFound)
 	}, arc.Parent(root))
 
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (ProjectData, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (ProjectData, error) {
 		id := r.PathValue("id")
 		return ProjectData{ID: id, Name: projectName(id)}, nil
 	}, arc.Parent(root))
 
-	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (TasksData, error) {
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (TasksData, error) {
 		copied := store.list(r.PathValue("id"))
 
 		return TasksData{
@@ -172,13 +172,13 @@ func newApp() *arc.App {
 		}
 	}))
 
-	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, r *http.Request) (SettingsData, error) {
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, w *arc.Responder, r *http.Request) (SettingsData, error) {
 		return SettingsData{Region: "eu-central-1"}, nil
 	}, arc.Parent(proj), arc.Meta(func(d SettingsData) arc.Head {
 		return arc.Head{Title: "Settings · Arc"}
 	}))
 
-	arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
+	arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
 		title := strings.TrimSpace(in.Title)
 		if title == "" {
 			return CreateTaskOutput{}, arc.ActionError("title is required")
@@ -186,7 +186,7 @@ func newApp() *arc.App {
 		return CreateTaskOutput{ID: store.add(in.ProjectID, title)}, nil
 	})
 
-	arc.Action(app, "tasks.toggle", func(ctx context.Context, r *http.Request, in ToggleTaskInput) (struct{}, error) {
+	arc.Action(app, "tasks.toggle", func(ctx context.Context, w *arc.Responder, r *http.Request, in ToggleTaskInput) (struct{}, error) {
 		if !store.toggle(in.ProjectID, in.TaskID) {
 			return struct{}{}, arc.ActionError("task not found")
 		}

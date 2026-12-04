@@ -16,7 +16,7 @@ import (
 func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 	app := arc.New(arc.WithLogger(slog.New(slog.DiscardHandler)))
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Cache(arc.CacheControl{
 		Public:               true,
@@ -26,8 +26,8 @@ func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 	}))
 
 	// 1. Leaf narrows MaxAge/SMaxAge/SWR -> minimum wins, Vary includes Accept & X-Arc-Loaded.
-	arc.Page(app, "/public", "public", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCacheControl(ctx, arc.CacheControl{
+	arc.Page(app, "/public", "public", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCacheControl(arc.CacheControl{
 			Public:               true,
 			MaxAge:               30 * time.Second,
 			SMaxAge:              60 * time.Second,
@@ -37,9 +37,9 @@ func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 	}, arc.Parent(root))
 
 	// 2. Leaf sets a cookie -> downgrades public to private and drops s-maxage.
-	arc.Page(app, "/with-cookie", "withCookie", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{Name: "sid", Value: "123", Path: "/"})
-		arc.SetCacheControl(ctx, arc.CacheControl{
+	arc.Page(app, "/with-cookie", "withCookie", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCookie(&http.Cookie{Name: "sid", Value: "123", Path: "/"})
+		w.SetCacheControl(arc.CacheControl{
 			Public:  true,
 			MaxAge:  60 * time.Second,
 			SMaxAge: 120 * time.Second,
@@ -48,22 +48,22 @@ func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 	}, arc.Parent(root))
 
 	// 3. Leaf sets NoStore -> wins for entire response; Vary is not unnecessarily added.
-	arc.Page(app, "/nostore", "nostore", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCacheControl(ctx, arc.CacheControl{NoStore: true})
+	arc.Page(app, "/nostore", "nostore", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCacheControl(arc.CacheControl{NoStore: true})
 		return struct{}{}, nil
 	}, arc.Parent(root))
 
 	// 4. Leaf returns unexpected 500 -> NO Cache-Control emitted.
-	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, errors.New("db failed")
 	}, arc.Parent(root))
 
 	// 5. Private parent layout + public child -> private wins even when parent is skipped via X-Arc-Loaded!
-	privLayout := arc.Layout(app, "/priv", "privLayout", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	privLayout := arc.Layout(app, "/priv", "privLayout", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Parent(root), arc.Cache(arc.CacheControl{Private: true, MaxAge: 20 * time.Second}))
-	arc.Page(app, "/priv/page", "privPage", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCacheControl(ctx, arc.CacheControl{Public: true, MaxAge: 120 * time.Second})
+	arc.Page(app, "/priv/page", "privPage", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCacheControl(arc.CacheControl{Public: true, MaxAge: 120 * time.Second})
 		return struct{}{}, nil
 	}, arc.Parent(privLayout))
 
@@ -127,18 +127,18 @@ func TestCacheControlChainMergingVaryAndCookieDowngrade(t *testing.T) {
 
 func TestCacheControlPreservesMultiVaryAndNeverCachesNotFoundPage(t *testing.T) {
 	app := arc.New()
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.AddHeader(ctx, "Vary", "Accept-Encoding")
-		arc.AddHeader(ctx, "Vary", "Accept-Language")
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.AddHeader("Vary", "Accept-Encoding")
+		w.AddHeader("Vary", "Accept-Language")
 		return struct{}{}, nil
 	}, arc.Cache(arc.CacheControl{Public: true, MaxAge: 60 * time.Second}))
 
-	arc.Page(app, "/{$}", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCacheControl(ctx, arc.CacheControl{Public: true, NoCache: true, MaxAge: 30 * time.Second})
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCacheControl(arc.CacheControl{Public: true, NoCache: true, MaxAge: 30 * time.Second})
 		return struct{}{}, nil
 	}, arc.Parent(root))
 
-	arc.NotFoundPage(app, "notFound", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.NotFoundPage(app, "notFound", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Parent(root))
 

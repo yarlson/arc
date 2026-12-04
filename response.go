@@ -1,14 +1,11 @@
 package arc
 
 import (
-	"context"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
-
-type responseBagKey struct{}
 
 type headerOp struct {
 	key string
@@ -16,26 +13,21 @@ type headerOp struct {
 	set bool
 }
 
-type responseBag struct {
+// Responder collects response headers, cookies, and cache directives for a
+// single loader or action. Parallel loaders each receive their own Responder,
+// and arc merges them deterministically in route chain order (root to leaf)
+// before writing response headers.
+type Responder struct {
 	mu      sync.Mutex
 	headers []headerOp
 	cookies []*http.Cookie
 	cache   *CacheControl
-	// caches accumulates per-route policies when bags are merged across a chain.
+	// caches accumulates per-route policies when responders are merged across a chain.
 	caches []CacheControl
 }
 
-func newResponseBag() *responseBag {
-	return &responseBag{}
-}
-
-func withResponseBag(ctx context.Context, bag *responseBag) context.Context {
-	return context.WithValue(ctx, responseBagKey{}, bag)
-}
-
-func responseBagFromContext(ctx context.Context) *responseBag {
-	bag, _ := ctx.Value(responseBagKey{}).(*responseBag)
-	return bag
+func newResponder() *Responder {
+	return &Responder{}
 }
 
 // isProtectedHeader blocks framing headers that would corrupt HTML or NDJSON responses.
@@ -51,54 +43,55 @@ func isProtectedHeader(key string) bool {
 // SetHeader sets a response header for the current loader or action.
 // Headers from parallel loaders are merged in route chain order (root to leaf).
 // Framing headers (Content-Type, Content-Length, Transfer-Encoding) are ignored.
-func SetHeader(ctx context.Context, key, value string) {
-	if key == "" || isProtectedHeader(key) {
+func (res *Responder) SetHeader(key, value string) {
+	if res == nil || key == "" || isProtectedHeader(key) {
 		return
 	}
-	bag := responseBagFromContext(ctx)
-	if bag == nil {
-		return
-	}
-	bag.mu.Lock()
-	bag.headers = append(bag.headers, headerOp{key: key, val: value, set: true})
-	bag.mu.Unlock()
+	res.mu.Lock()
+	res.headers = append(res.headers, headerOp{key: key, val: value, set: true})
+	res.mu.Unlock()
 }
 
 // AddHeader appends a response header value for the current loader or action.
 // Headers from parallel loaders are merged in route chain order (root to leaf).
 // Framing headers (Content-Type, Content-Length, Transfer-Encoding) are ignored.
-func AddHeader(ctx context.Context, key, value string) {
-	if key == "" || isProtectedHeader(key) {
+func (res *Responder) AddHeader(key, value string) {
+	if res == nil || key == "" || isProtectedHeader(key) {
 		return
 	}
-	bag := responseBagFromContext(ctx)
-	if bag == nil {
-		return
-	}
-	bag.mu.Lock()
-	bag.headers = append(bag.headers, headerOp{key: key, val: value, set: false})
-	bag.mu.Unlock()
+	res.mu.Lock()
+	res.headers = append(res.headers, headerOp{key: key, val: value, set: false})
+	res.mu.Unlock()
 }
 
 // SetCookie adds a Set-Cookie header for the current loader or action.
 // Cookies from parallel loaders are merged in route chain order (root to leaf).
-func SetCookie(ctx context.Context, cookie *http.Cookie) {
-	if cookie == nil {
-		return
-	}
-	bag := responseBagFromContext(ctx)
-	if bag == nil {
+func (res *Responder) SetCookie(cookie *http.Cookie) {
+	if res == nil || cookie == nil {
 		return
 	}
 	copied := *cookie
-	bag.mu.Lock()
-	bag.cookies = append(bag.cookies, &copied)
-	bag.mu.Unlock()
+	res.mu.Lock()
+	res.cookies = append(res.cookies, &copied)
+	res.mu.Unlock()
 }
 
-func mergeResponseBags(bags []*responseBag) *responseBag {
-	merged := newResponseBag()
-	for _, b := range bags {
+// SetCacheControl sets the Cache-Control policy for the current loader response.
+// It overrides any static arc.Cache option on the same route, and merges with
+// sibling routes in the chain using the most restrictive policy.
+func (res *Responder) SetCacheControl(cc CacheControl) {
+	if res == nil {
+		return
+	}
+	copied := cc
+	res.mu.Lock()
+	res.cache = &copied
+	res.mu.Unlock()
+}
+
+func mergeResponders(responders []*Responder) *Responder {
+	merged := newResponder()
+	for _, b := range responders {
 		if b == nil {
 			continue
 		}
@@ -114,21 +107,21 @@ func mergeResponseBags(bags []*responseBag) *responseBag {
 	return merged
 }
 
-func (b *responseBag) apply(dst http.Header) {
-	b.applyInternal(dst, false)
+func (res *Responder) apply(dst http.Header) {
+	res.applyInternal(dst, false)
 }
 
-func (b *responseBag) applyPage(dst http.Header) {
-	b.applyInternal(dst, true)
+func (res *Responder) applyPage(dst http.Header) {
+	res.applyInternal(dst, true)
 }
 
-func (b *responseBag) applyInternal(dst http.Header, includeCache bool) {
-	if b == nil {
+func (res *Responder) applyInternal(dst http.Header, includeCache bool) {
+	if res == nil {
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, op := range b.headers {
+	res.mu.Lock()
+	defer res.mu.Unlock()
+	for _, op := range res.headers {
 		if isProtectedHeader(op.key) {
 			continue
 		}
@@ -138,7 +131,7 @@ func (b *responseBag) applyInternal(dst http.Header, includeCache bool) {
 			dst.Add(op.key, op.val)
 		}
 	}
-	for _, c := range b.cookies {
+	for _, c := range res.cookies {
 		if v := c.String(); v != "" {
 			dst.Add("Set-Cookie", v)
 		}
@@ -146,11 +139,11 @@ func (b *responseBag) applyInternal(dst http.Header, includeCache bool) {
 	if !includeCache {
 		return
 	}
-	policies := b.caches
-	if b.cache != nil {
-		policies = append([]CacheControl{*b.cache}, policies...)
+	policies := res.caches
+	if res.cache != nil {
+		policies = append([]CacheControl{*res.cache}, policies...)
 	}
-	hasSetCookie := len(b.cookies) > 0 || len(dst.Values("Set-Cookie")) > 0
+	hasSetCookie := len(res.cookies) > 0 || len(dst.Values("Set-Cookie")) > 0
 	if cc, noStore, ok := formatMergedCacheControl(policies, hasSetCookie); ok {
 		dst.Set("Cache-Control", cc)
 		if !noStore {
@@ -161,13 +154,13 @@ func (b *responseBag) applyInternal(dst http.Header, includeCache bool) {
 
 // applyCookiesToRequest updates req's Cookie header with cookies set or deleted
 // by an action so same-round-trip revalidation loaders see the new cookie state.
-func (b *responseBag) applyCookiesToRequest(req *http.Request) {
-	if b == nil {
+func (res *Responder) applyCookiesToRequest(req *http.Request) {
+	if res == nil {
 		return
 	}
-	b.mu.Lock()
-	cookies := append([]*http.Cookie(nil), b.cookies...)
-	b.mu.Unlock()
+	res.mu.Lock()
+	cookies := append([]*http.Cookie(nil), res.cookies...)
+	res.mu.Unlock()
 	if len(cookies) == 0 {
 		return
 	}

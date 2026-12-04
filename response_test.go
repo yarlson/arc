@@ -14,25 +14,25 @@ import (
 
 func TestParallelLoadersMergeHeadersAndCookiesDeterministically(t *testing.T) {
 	app := arc.New()
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetHeader(ctx, "X-Owner", "root")
-		arc.AddHeader(ctx, "X-Trace", "root")
-		arc.SetHeader(ctx, "Content-Type", "text/plain")
-		arc.SetHeader(ctx, "Content-Length", "9999")
-		arc.SetHeader(ctx, "Transfer-Encoding", "chunked")
-		arc.SetCookie(ctx, &http.Cookie{Name: "from_root", Value: "1", Path: "/"})
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetHeader("X-Owner", "root")
+		w.AddHeader("X-Trace", "root")
+		w.SetHeader("Content-Type", "text/plain")
+		w.SetHeader("Content-Length", "9999")
+		w.SetHeader("Transfer-Encoding", "chunked")
+		w.SetCookie(&http.Cookie{Name: "from_root", Value: "1", Path: "/"})
 		return struct{}{}, nil
 	})
-	mid := arc.Layout(app, "/app", "mid", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetHeader(ctx, "X-Owner", "mid")
-		arc.AddHeader(ctx, "X-Trace", "mid")
-		arc.SetCookie(ctx, &http.Cookie{Name: "from_mid", Value: "2", Path: "/"})
+	mid := arc.Layout(app, "/app", "mid", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetHeader("X-Owner", "mid")
+		w.AddHeader("X-Trace", "mid")
+		w.SetCookie(&http.Cookie{Name: "from_mid", Value: "2", Path: "/"})
 		return struct{}{}, nil
 	}, arc.Parent(root))
-	arc.Page(app, "/app/page", "page", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetHeader(ctx, "X-Owner", "leaf")
-		arc.AddHeader(ctx, "X-Trace", "leaf")
-		arc.SetCookie(ctx, &http.Cookie{Name: "from_leaf", Value: "3", Path: "/"})
+	arc.Page(app, "/app/page", "page", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetHeader("X-Owner", "leaf")
+		w.AddHeader("X-Trace", "leaf")
+		w.SetCookie(&http.Cookie{Name: "from_leaf", Value: "3", Path: "/"})
 		return struct{}{}, nil
 	}, arc.Parent(mid))
 
@@ -69,12 +69,12 @@ func TestParallelLoadersMergeHeadersAndCookiesDeterministically(t *testing.T) {
 
 func TestLoaderRedirectAppliesCookiesAndBlocksOpenRedirect(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/oauth", "oauth", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "abc", Path: "/", HttpOnly: true})
+	arc.Page(app, "/oauth", "oauth", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCookie(&http.Cookie{Name: "session", Value: "abc", Path: "/", HttpOnly: true})
 		return struct{}{}, arc.Redirect("/dashboard", http.StatusFound)
 	})
-	arc.Page(app, "/evil", "evil", func(ctx context.Context, r *http.Request) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "should-not-set", Path: "/"})
+	arc.Page(app, "/evil", "evil", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		w.SetCookie(&http.Cookie{Name: "session", Value: "should-not-set", Path: "/"})
 		return struct{}{}, arc.Redirect("https://evil.example/phish", http.StatusFound)
 	})
 
@@ -113,22 +113,22 @@ func TestLoaderRedirectAppliesCookiesAndBlocksOpenRedirect(t *testing.T) {
 
 func TestActionSetAndDeleteCookiePropagatesToSameRoundTripRevalidation(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/dashboard", "dashboard", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.Page(app, "/dashboard", "dashboard", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		c, err := r.Cookie("session")
 		if err != nil {
 			return map[string]string{"user": "anon"}, nil
 		}
 		return map[string]string{"user": c.Value}, nil
 	})
-	arc.Action(app, "auth.login", func(ctx context.Context, r *http.Request, in struct {
+	arc.Action(app, "auth.login", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct {
 		User string `json:"user"`
 	}) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: in.User, Path: "/", HttpOnly: true})
-		arc.SetHeader(ctx, "X-Auth-Action", "login")
+		w.SetCookie(&http.Cookie{Name: "session", Value: in.User, Path: "/", HttpOnly: true})
+		w.SetHeader("X-Auth-Action", "login")
 		return struct{}{}, arc.Redirect("/dashboard", http.StatusSeeOther)
 	})
-	arc.Action(app, "auth.logout", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{
+	arc.Action(app, "auth.logout", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
+		w.SetCookie(&http.Cookie{
 			Name:    "session",
 			Value:   "",
 			Path:    "/",
@@ -211,24 +211,24 @@ func TestActionSetAndDeleteCookiePropagatesToSameRoundTripRevalidation(t *testin
 func TestActionCookiePathScopingAndSessionRotationDedup(t *testing.T) {
 	var seenCookies []string
 	app := arc.New()
-	arc.Page(app, "/admin/panel", "admin", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/admin/panel", "admin", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		seenCookies = nil
 		for _, c := range r.Cookies() {
 			seenCookies = append(seenCookies, c.Name+"="+c.Value)
 		}
 		return struct{}{}, nil
 	})
-	arc.Page(app, "/administrator", "administrator", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/administrator", "administrator", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		seenCookies = nil
 		for _, c := range r.Cookies() {
 			seenCookies = append(seenCookies, c.Name+"="+c.Value)
 		}
 		return struct{}{}, nil
 	})
-	arc.Action(app, "session.rotate", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
-		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
-		arc.SetCookie(ctx, &http.Cookie{Name: "session", Value: "new-tok", Path: "/"})
-		arc.SetCookie(ctx, &http.Cookie{Name: "admin_only", Value: "yes", Path: "/admin"})
+	arc.Action(app, "session.rotate", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
+		w.SetCookie(&http.Cookie{Name: "session", Value: "", Path: "/", MaxAge: -1})
+		w.SetCookie(&http.Cookie{Name: "session", Value: "new-tok", Path: "/"})
+		w.SetCookie(&http.Cookie{Name: "admin_only", Value: "yes", Path: "/admin"})
 		return struct{}{}, nil
 	})
 

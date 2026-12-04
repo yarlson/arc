@@ -59,10 +59,10 @@ func TestHooksObserveLoadersActionsAndParentedDefers(t *testing.T) {
 		}),
 	)
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
-	arc.Page(app, "/items", "items", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/items", "items", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"ok": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				span, _ := ctx.Value(spanKey{}).(string)
@@ -74,7 +74,7 @@ func TestHooksObserveLoadersActionsAndParentedDefers(t *testing.T) {
 		}, nil
 	}, arc.Parent(root))
 
-	arc.Action(app, "items.save", func(ctx context.Context, r *http.Request, in struct{}) (string, error) {
+	arc.Action(app, "items.save", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (string, error) {
 		span, _ := ctx.Value(spanKey{}).(string)
 		if span != "action:items.save" {
 			return "", errors.New("missing action span")
@@ -169,7 +169,7 @@ func TestLoaderHookCancelDoesNotAbortAsyncAndReportsPanics(t *testing.T) {
 		}),
 	)
 
-	arc.Page(app, "/async", "async", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/async", "async", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"later": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				<-gate
@@ -181,7 +181,7 @@ func TestLoaderHookCancelDoesNotAbortAsyncAndReportsPanics(t *testing.T) {
 			}),
 		}, nil
 	})
-	arc.Action(app, "boom", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "boom", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		panic("action crash")
 	})
 

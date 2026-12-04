@@ -18,23 +18,23 @@ import (
 
 func newFailingApp(opts ...arc.Option) *arc.App {
 	app := arc.New(opts...)
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{User: "Yaroslav"}, nil
 	})
-	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		panic("secret db password")
 	}, arc.Parent(root))
-	arc.Page(app, "/fail", "fail", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/fail", "fail", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, errors.New("secret query failed")
 	}, arc.Parent(root))
-	arc.Page(app, "/slow", "slow", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/slow", "slow", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"later": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				return "", errors.New("secret upstream timeout")
 			}),
 		}, nil
 	}, arc.Parent(root))
-	arc.Action(app, "explode", func(ctx context.Context, r *http.Request, in struct{}) (struct{}, error) {
+	arc.Action(app, "explode", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
 		panic("secret action panic")
 	})
 	return app
@@ -200,7 +200,7 @@ func TestDevManifestIsServedOnlyInDevMode(t *testing.T) {
 
 func TestDevShellInstallsReactRefreshPreambleBeforeEntry(t *testing.T) {
 	app := arc.New(arc.WithDevServer("http://localhost:5173", "src/main.tsx"))
-	arc.Page(app, "/", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
 	rec := httptest.NewRecorder()
@@ -220,7 +220,7 @@ func TestDevShellInstallsReactRefreshPreambleBeforeEntry(t *testing.T) {
 func TestInitPayloadIncludesPathParamsAndDevTimings(t *testing.T) {
 	newApp := func(opts ...arc.Option) *arc.App {
 		app := arc.New(opts...)
-		arc.Page(app, "/projects/{id}/files/{path...}", "file", func(ctx context.Context, r *http.Request) (struct{}, error) {
+		arc.Page(app, "/projects/{id}/files/{path...}", "file", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 			return struct{}{}, nil
 		})
 		return app
@@ -246,7 +246,7 @@ func TestLogsOmitQueryStrings(t *testing.T) {
 
 	serveNDJSON(t, newFailingApp(arc.WithLogger(logger)), "GET", "/fail?token=reset-secret-123")
 	devApp := arc.New(arc.WithDevServer("http://localhost:5173", ""), arc.WithLogger(logger))
-	arc.Page(devApp, "/ok", "ok", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(devApp, "/ok", "ok", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
 	serveNDJSON(t, devApp, "GET", "/ok?token=reset-secret-456")
@@ -273,7 +273,7 @@ func TestHeadKeepsItsDefaultJSONEncoding(t *testing.T) {
 
 func TestDevModeSendsDeferredFailureDetails(t *testing.T) {
 	app := arc.New(arc.WithDevServer("http://localhost:5173", ""), arc.WithLogger(slog.New(slog.DiscardHandler)))
-	arc.Page(app, "/d", "d", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/d", "d", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"later": arc.Async(ctx, func(ctx context.Context) (string, error) { panic("nil map") }),
 		}, nil
@@ -288,10 +288,10 @@ func TestDevModeSendsDeferredFailureDetails(t *testing.T) {
 
 func TestPayloadCarriesMetadataPerRoute(t *testing.T) {
 	app := arc.New()
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Meta(func(struct{}) arc.Head { return arc.Head{Title: "Site", OGImage: "https://x/og.png"} }))
-	arc.Page(app, "/a", "a", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/a", "a", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head { return arc.Head{Title: "A"} }))
 
@@ -306,7 +306,7 @@ func TestRunWritesTypesWhenARCTypegenIsSet(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "arc.gen.ts")
 	t.Setenv("ARC_TYPEGEN", path)
 	app := arc.New()
-	arc.Page(app, "/", "home", func(ctx context.Context, r *http.Request) (rootData, error) {
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{}, nil
 	})
 
@@ -336,10 +336,10 @@ func TestDeferredFailureLogNamesRequestPathAndRoute(t *testing.T) {
 func TestDevModeServesSameOriginModulesAndBuildGeneration(t *testing.T) {
 	t.Setenv("ARC_DEV_GENERATION", "7")
 	app := arc.New(arc.WithDevServer("/_arc/vite", "frontend/main.tsx"), arc.WithLogger(slog.New(slog.DiscardHandler)))
-	arc.Page(app, "/", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
-	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, errors.New("broken")
 	})
 

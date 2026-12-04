@@ -150,12 +150,12 @@ type LoaderResult[T any] struct {
 	Err     error
 }
 
-// RunLoader executes a single arc loader with a real defer stream and response
-// collector, waits for all arc.Async goroutines to complete, and returns the
+// RunLoader executes a single arc loader with a real defer stream and
+// Responder, waits for all arc.Async goroutines to complete, and returns the
 // typed result, deferred frames, response headers, cookies, and error.
 func RunLoader[T any](
 	t testing.TB,
-	loader func(context.Context, *http.Request) (T, error),
+	loader func(context.Context, *arc.Responder, *http.Request) (T, error),
 	req *http.Request,
 ) LoaderResult[T] {
 	t.Helper()
@@ -169,7 +169,7 @@ func RunLoader[T any](
 	)
 
 	app := arc.New(arc.WithLogger(slog.New(slog.DiscardHandler)))
-	arc.Page(app, "/", "test", func(ctx context.Context, _ *http.Request) (T, error) {
+	arc.Page(app, "/", "test", func(ctx context.Context, w *arc.Responder, _ *http.Request) (T, error) {
 		defer func() {
 			if rec := recover(); rec != nil {
 				gotErr = fmt.Errorf("panic: %v", rec)
@@ -177,7 +177,7 @@ func RunLoader[T any](
 			}
 		}()
 		// Pass req (not ServeMux's matched request) so caller-supplied PathValue calls remain intact.
-		data, err := loader(ctx, req.WithContext(ctx))
+		data, err := loader(ctx, w, req.WithContext(ctx))
 		gotData = data
 		gotErr = err
 		return data, err
