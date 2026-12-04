@@ -36,6 +36,28 @@ EXPOSE 8080
 ENTRYPOINT ["/tasks", "-addr", ":8080"]
 ```
 
+## Observability Hooks
+
+Wire OpenTelemetry spans, Prometheus metrics, or error trackers with zero extra dependencies using `arc.WithHooks`:
+
+```go
+app := arc.New(arc.WithHooks(arc.Hooks{
+    OnLoader: func(ctx context.Context, e arc.LoaderEvent) (context.Context, func(error)) {
+        ctx, span := tracer.Start(ctx, "loader:"+e.RouteID)
+        return ctx, func(err error) { span.End() }
+    },
+    OnDefer: func(ctx context.Context, e arc.DeferEvent) (context.Context, func(error)) {
+        // ctx inherits values from OnLoader, so deferred spans parent automatically.
+        ctx, span := tracer.Start(ctx, "defer:"+e.RouteID)
+        return ctx, func(err error) { span.End() }
+    },
+    OnAction: func(ctx context.Context, e arc.ActionEvent) (context.Context, func(error)) {
+        ctx, span := tracer.Start(ctx, "action:"+e.Name)
+        return ctx, func(err error) { span.End() }
+    },
+}))
+```
+
 ## Architecture Tradeoff
 
 Because no JavaScript engine runs on the backend, `<head>` metadata is server-rendered by Go while `<div id="root">` mounts on the client via `createRoot`. You get a single static binary, zero Node/Bun runtime ops, and zero hydration mismatches, while giving up pre-rendered React body HTML before JavaScript loads.

@@ -465,6 +465,17 @@ function Overlay({ error, onClose }: { error: ArcError; onClose: () => void }) {
   );
 }
 
+function isClientStatusError(err: ArcError | null): boolean {
+  return Boolean(
+    err &&
+      err.status !== undefined &&
+      err.status >= 400 &&
+      err.status < 500 &&
+      !err.stack &&
+      !err.snippet
+  );
+}
+
 function ArcDevTools() {
   const { state, dismissErrors } = useRouterInternals();
   const [open, setOpen] = useState(false);
@@ -473,7 +484,9 @@ function ArcDevTools() {
 
   const overlayError: ArcError | null = state.buildError
     ? { message: "Go build failed", stack: state.buildError }
-    : state.error;
+    : isClientStatusError(state.error)
+      ? null
+      : state.error;
 
   return (
     <ShadowRoot>

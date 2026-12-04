@@ -28,7 +28,7 @@ func TestWithAssetsResolvesViteManifestAndServesImmutableAssets(t *testing.T) {
 	}
 
 	app := arc.New(arc.WithAssets(fsys))
-	arc.Page(app, "/", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
 
@@ -73,7 +73,7 @@ func TestWithAssetsResolvesViteManifestAndServesImmutableAssets(t *testing.T) {
 
 func TestWithDevServerInjectsViteClientHMR(t *testing.T) {
 	app := arc.New(arc.WithDevServer("http://localhost:5173/", "src/main.tsx"))
-	arc.Page(app, "/", "home", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, nil
 	})
 

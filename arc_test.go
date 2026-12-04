@@ -39,17 +39,17 @@ func TestInitialGetRendersDynamicHeadAndStreamsDeferredGoroutines(t *testing.T) 
 	gate := make(chan struct{})
 	app := arc.New(arc.WithEntry("/assets/main.js", "/assets/main.css"))
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		return rootData{User: "Yaroslav"}, nil
 	}, arc.Meta(func(d rootData) arc.Head {
 		return arc.Head{Title: "Arc"}
 	}))
 
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (projectData, error) {
 		return projectData{ProjectID: r.PathValue("id")}, nil
 	}, arc.Parent(root))
 
-	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, r *http.Request) (tasksData, error) {
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (tasksData, error) {
 		return tasksData{
 			Title: "Sprint </script><script>alert(1)</script>\u2028",
 			Stats: arc.Async(ctx, func(ctx context.Context) (statsData, error) {
@@ -105,15 +105,15 @@ func TestSoftNavSkipsAlreadyLoadedParentLayouts(t *testing.T) {
 	var rootRuns, projRuns, settingsRuns atomic.Int32
 	app := arc.New()
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (rootData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
 		rootRuns.Add(1)
 		return rootData{User: "Yaroslav"}, nil
 	})
-	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, r *http.Request) (projectData, error) {
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (projectData, error) {
 		projRuns.Add(1)
 		return projectData{ProjectID: r.PathValue("id")}, nil
 	}, arc.Parent(root))
-	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, r *http.Request) (settingsData, error) {
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
 		settingsRuns.Add(1)
 		return settingsData{Region: "eu-central-1"}, nil
 	}, arc.Parent(proj))
@@ -153,7 +153,7 @@ func TestClientDisconnectCancelsDeferredGoroutines(t *testing.T) {
 	canceled := make(chan struct{})
 
 	app := arc.New()
-	arc.Page(app, "/slow", "slow", func(ctx context.Context, r *http.Request) (map[string]any, error) {
+	arc.Page(app, "/slow", "slow", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
 		return map[string]any{
 			"slow": arc.Async(ctx, func(ctx context.Context) (string, error) {
 				close(started)
@@ -183,7 +183,7 @@ func TestClientDisconnectCancelsDeferredGoroutines(t *testing.T) {
 
 func TestLoaderRedirectWorksForBothHTMLAndNDJSON(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/private", "private", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/private", "private", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, arc.Redirect("/login", http.StatusFound)
 	})
 
@@ -207,7 +207,7 @@ func TestLoaderRedirectWorksForBothHTMLAndNDJSON(t *testing.T) {
 
 func TestLoaderPanicRecoversWithoutCrashingOrLeaking(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/boom", "boom", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		panic("sensitive internal stack")
 	})
 
@@ -225,10 +225,10 @@ func TestLoaderPanicRecoversWithoutCrashingOrLeaking(t *testing.T) {
 
 func TestLoaderRejectsOpenRedirectAndNeverSkipsLeafRoute(t *testing.T) {
 	app := arc.New()
-	arc.Page(app, "/evil", "evil", func(ctx context.Context, r *http.Request) (struct{}, error) {
+	arc.Page(app, "/evil", "evil", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
 		return struct{}{}, arc.Redirect("https://evil.example/phish", http.StatusFound)
 	})
-	arc.Page(app, "/leaf", "leaf", func(ctx context.Context, r *http.Request) (map[string]string, error) {
+	arc.Page(app, "/leaf", "leaf", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
 		return map[string]string{"ok": "yes"}, nil
 	})
 
@@ -248,5 +248,73 @@ func TestLoaderRejectsOpenRedirectAndNeverSkipsLeafRoute(t *testing.T) {
 	app.Handler().ServeHTTP(leafRec, leafReq)
 	if !strings.Contains(leafRec.Body.String(), `"ok":"yes"`) {
 		t.Fatalf("leaf route was skipped unexpectedly: %s", leafRec.Body.String())
+	}
+}
+
+func TestParamAwareIntermediateLayoutReuse(t *testing.T) {
+	var rootRuns, projRuns, tasksRuns, settingsRuns atomic.Int32
+	app := arc.New()
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
+		rootRuns.Add(1)
+		return rootData{User: "Yaroslav"}, nil
+	})
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (projectData, error) {
+		projRuns.Add(1)
+		return projectData{ProjectID: r.PathValue("id")}, nil
+	}, arc.Parent(root))
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
+		tasksRuns.Add(1)
+		return map[string]string{"view": "tasks", "id": r.PathValue("id")}, nil
+	}, arc.Parent(proj))
+	arc.Page(app, "/projects/{id}/settings", "settings", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
+		settingsRuns.Add(1)
+		return settingsData{Region: "eu-central-1"}, nil
+	}, arc.Parent(proj))
+
+	// 1. Initial load emits layoutKeys: {"root":"","project":"id=42"}
+	req1 := httptest.NewRequest("GET", "http://example.com/projects/42/tasks", nil)
+	req1.Header.Set("Accept", "application/x-ndjson")
+	rec1 := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec1, req1)
+
+	var frame1 struct {
+		LayoutKeys map[string]string `json:"layoutKeys"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rec1.Body.String())), &frame1); err != nil {
+		t.Fatalf("invalid init frame: %v", err)
+	}
+	if frame1.LayoutKeys["root"] != "" || frame1.LayoutKeys["project"] != "id=42" {
+		t.Fatalf("unexpected layoutKeys: %+v", frame1.LayoutKeys)
+	}
+
+	// 2. Navigate /projects/42/tasks -> /projects/42/settings with matching key: BOTH root and project skipped!
+	rootRuns.Store(0)
+	projRuns.Store(0)
+	req2 := httptest.NewRequest("GET", "http://example.com/projects/42/settings", nil)
+	req2.Header.Set("Accept", "application/x-ndjson")
+	req2.Header.Set("X-Arc-Loaded", "root,project:id=42")
+	rec2 := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec2, req2)
+	if rootRuns.Load() != 0 || projRuns.Load() != 0 || settingsRuns.Load() != 1 {
+		t.Fatalf("same project param should skip root & project: root=%d proj=%d settings=%d",
+			rootRuns.Load(), projRuns.Load(), settingsRuns.Load())
+	}
+
+	// 3. Navigate /projects/42/settings -> /projects/99/tasks with old key: root skipped, project RELOADED!
+	rootRuns.Store(0)
+	projRuns.Store(0)
+	tasksRuns.Store(0)
+	req3 := httptest.NewRequest("GET", "http://example.com/projects/99/tasks", nil)
+	req3.Header.Set("Accept", "application/x-ndjson")
+	req3.Header.Set("X-Arc-Loaded", "root,project:id=42")
+	rec3 := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec3, req3)
+	if rootRuns.Load() != 0 || projRuns.Load() != 1 || tasksRuns.Load() != 1 {
+		t.Fatalf("changed project param must reload project: root=%d proj=%d tasks=%d",
+			rootRuns.Load(), projRuns.Load(), tasksRuns.Load())
+	}
+	if !strings.Contains(rec3.Body.String(), `"project":"id=99"`) {
+		t.Fatalf("expected updated layoutKeys for id=99: %s", rec3.Body.String())
 	}
 }
