@@ -390,7 +390,7 @@ func TestDefineRoutesKeysIgnoresComments(t *testing.T) {
 	src := `defineRoutes({
   // the shell, with a comma, in the comment
   root: Root,
-  /* tasks: Old, */ tasks: Tasks,
+  /* tasks: Old, */ tasks: { component: Tasks, error: TasksError },
   settings: () => <a href="http://x/y">s</a>,
 })`
 	keys, ok, err := defineRoutesKeys(src)

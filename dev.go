@@ -137,17 +137,78 @@ func (a *App) logFailure(msg string, r *http.Request, err error) failure {
 	return f
 }
 
-func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON bool, err error) {
+func (a *App) statusErrorPayload(err error, se *StatusError) map[string]any {
+	payload := map[string]any{
+		"status":  se.Status,
+		"message": se.Message,
+	}
+	var le *loaderError
+	if errors.As(err, &le) && le.route != nil {
+		payload["route"] = le.route.ID
+		if a.devMode() && le.route.source != "" {
+			payload["source"] = le.route.source
+		}
+	}
+	return payload
+}
+
+func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON bool, stream *deferStream, res chainResult, err error) {
+	var statusErr *StatusError
+	if errors.As(err, &statusErr) {
+		stream.closeWhenDone()
+		res.response.apply(w.Header())
+		errPayload := a.statusErrorPayload(err, statusErr)
+		if isNDJSON {
+			rc := http.NewResponseController(w)
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(statusErr.Status)
+			enc := json.NewEncoder(w)
+			if encErr := enc.Encode(a.errorFramePayload(r, res, errPayload)); encErr != nil {
+				return
+			}
+			_ = rc.Flush()
+			streamNDJSONDefers(r.Context(), w, rc, enc, stream)
+			return
+		}
+		a.writeHTMLRoute(w, r, stream, res, statusErr.Status, errPayload)
+		return
+	}
+
 	f := a.logFailure("arc: loader failed", r, err)
 	if !a.devMode() {
+		errPayload := map[string]any{
+			"status":  http.StatusInternalServerError,
+			"message": "loader error",
+			"route":   f.Route,
+		}
+		if isNDJSON {
+			stream.closeWhenDone()
+			rc := http.NewResponseController(w)
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			enc := json.NewEncoder(w)
+			if encErr := enc.Encode(a.errorFramePayload(r, res, errPayload)); encErr != nil {
+				return
+			}
+			_ = rc.Flush()
+			streamNDJSONDefers(r.Context(), w, rc, enc, stream)
+			return
+		}
+		if a.assetsConfigured {
+			stream.closeWhenDone()
+			a.writeHTMLRoute(w, r, stream, res, http.StatusInternalServerError, errPayload)
+			return
+		}
+		stream.abort()
 		http.Error(w, "loader error", http.StatusInternalServerError)
 		return
 	}
+	stream.abort()
 	f = withSnippet(f)
 	if isNDJSON {
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"kind": "error", "error": f})
+		_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, f))
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

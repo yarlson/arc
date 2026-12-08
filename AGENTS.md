@@ -17,7 +17,8 @@ Instructions for coding agents working in `github.com/yarlson/arc`.
 
 ## Repository Layout
 
-- `app.go`, `route.go`, `defer.go`, `action.go`, `typegen.go`, `assets.go` — core Go framework + `*_test.go`.
+- `app.go`, `route.go`, `defer.go`, `action.go`, `response.go`, `errors.go`, `cache.go`, `hooks.go`, `typegen.go`, `assets.go` — core Go framework + `*_test.go`.
+- `arctest/` — stdlib-only test helpers (`RunLoader`, `DecodeNDJSON`).
 - `dev.go` — dev mode: failure logging, panic location and source snippet, dev error responses, and the route manifest.
 - `run.go` — `App.Run`: the `-addr`/`-dev`/`-typegen` flags and `ARC_*` environment variables that `cmd/arc` relies on.
 - `cmd/arc/` — `arc dev` supervisor (one-port proxy for the app and Vite, Go file watcher, rebuild, Vite process), `arc typegen`, `build`, `doctor`, and `new` (project template in `cmd/arc/template/`).

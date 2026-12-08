@@ -26,6 +26,8 @@ Running `go run . -typegen web/src/arc.gen.ts` emits interfaces in under 1 ms:
 | `omitempty` / `omitzero` | optional property (`?`) |
 | `json:"-"` | omitted |
 | `arc.Defer[T]` | `Promise<T>` |
+| `*multipart.FileHeader` | `File \| null` |
+| `[]*multipart.FileHeader` | `File[]` |
 | anonymous embedded struct | flattened fields |
 
 The file also contains `ArcParams`, the path parameters of each route, and `ArcPath`, a template literal type that matches the URL of every page:
@@ -44,13 +46,14 @@ export type ArcPath = `/` | `/projects/${string}/tasks`;
 Pass the generated types to `createTypedHooks`:
 
 ```tsx
-const { useLoaderData, useAction, useParams, Link, Form } =
+const { useLoaderData, useAction, useParams, usePrefetch, Link, Form } =
   createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
 
 const project = useLoaderData("project"); // ProjectData, also from a child route
 const { id } = useParams("tasks");        // { id: string }
+const prefetch = usePrefetch();           // accepts ArcHref<ArcPath>
 <Link to={`/projects/${id}/settings`}>Settings</Link> // must match ArcPath, optionally with ?query or #hash
-<Form action="tasks.create">…</Form>       // must be a key of ArcActions
+<Form action="tasks.create" onResult={(res) => { /* res.data is typed */ }}>…</Form>       // must be a key of ArcActions
 ```
 
 `ArcParams` and `ArcPath` are optional. `createTypedHooks<ArcRoutes, ArcActions>()` still works.

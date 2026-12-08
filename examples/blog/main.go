@@ -98,13 +98,13 @@ func newBlogApp() *arc.App {
 
 	app := arc.New(opts...)
 
-	root := arc.Layout(app, "/", "root", func(ctx context.Context, r *http.Request) (SiteData, error) {
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (SiteData, error) {
 		return SiteData{SiteName: "Arc Engineering Blog"}, nil
 	}, arc.Meta(func(d SiteData) arc.Head {
 		return arc.Head{Title: d.SiteName}
 	}))
 
-	arc.Page(app, "/{$}", "index", func(ctx context.Context, r *http.Request) (IndexData, error) {
+	arc.Page(app, "/{$}", "index", func(ctx context.Context, w *arc.Responder, r *http.Request) (IndexData, error) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 		list := make([]PostSummary, 0, len(store.order))
@@ -125,7 +125,7 @@ func newBlogApp() *arc.App {
 		}
 	}))
 
-	arc.Page(app, "/posts/{slug}", "post", func(ctx context.Context, r *http.Request) (PostData, error) {
+	arc.Page(app, "/posts/{slug}", "post", func(ctx context.Context, w *arc.Responder, r *http.Request) (PostData, error) {
 		slug := r.PathValue("slug")
 		store.mu.Lock()
 		p, ok := store.posts[slug]
@@ -150,7 +150,7 @@ func newBlogApp() *arc.App {
 		}
 	}))
 
-	arc.Action(app, "comments.add", func(ctx context.Context, r *http.Request, in AddCommentInput) (AddCommentOutput, error) {
+	arc.Action(app, "comments.add", func(ctx context.Context, w *arc.Responder, r *http.Request, in AddCommentInput) (AddCommentOutput, error) {
 		author := strings.TrimSpace(in.Author)
 		body := strings.TrimSpace(in.Body)
 		if author == "" || body == "" {

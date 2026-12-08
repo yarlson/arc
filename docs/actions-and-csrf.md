@@ -11,7 +11,7 @@ type CreateTaskOutput struct {
     ID string `json:"id"`
 }
 
-arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
+arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *http.Request, in CreateTaskInput) (CreateTaskOutput, error) {
     if strings.TrimSpace(in.Title) == "" {
         return CreateTaskOutput{}, arc.ActionError("title is required")
     }
@@ -34,6 +34,27 @@ arc.Action(app, "tasks.create", func(ctx context.Context, r *http.Request, in Cr
 
 When called from React (`<Form action="tasks.create">` or `useAction("tasks.create")`), the client sends `Accept: application/x-ndjson` and `X-Arc-Route`. After the action succeeds, Go re-runs the active route's loaders and streams `action`, `init`, and `defer` frames in the same HTTP response.
 
+## Field Validation Errors and Form State
+
+Return `arc.ActionFieldErrors("validation failed", map[string]string{"title": "title is required"})` for per-field `422` validation errors. On the client:
+
+- `useAction("tasks.create")` returns `{ submit, pending, error, fieldErrors, data, reset }`.
+- `<Form action="tasks.create" resetOnSuccess onResult={...}>` provides `{ pending, error, fieldErrors }` to child components via `useFormState()`. In `createTypedHooks`, `onResult` receives the typed `ActionResult<Out>`.
+
+## Multipart File Uploads
+
+`<Form encType="multipart/form-data">` (or any `<Form>` containing a file input) and `useAction().submit(formData)` send `FormData` directly without stripping files. On the Go side, decode uploaded files directly into action input structs using `*multipart.FileHeader` or `[]*multipart.FileHeader` (mapped to `File | null` and `File[]` by typegen), or read `r.FormFile(...)` / `r.MultipartForm`. All uploads run behind `CrossOriginProtection`, `MaxBytesReader`, and automatic temp-file cleanup.
+
+## Cookies, Headers, and Action Middleware
+
+Actions receive `w *arc.Responder` and can call `w.SetCookie(cookie)` and `w.SetHeader(key, value)` to set or clear session cookies on login/logout. Cookies set or deleted by an action are propagated into the same-round-trip revalidation request so loaders immediately see the updated session state.
+
+Attach middleware globally with `arc.WithActionMiddleware(mw...)` or per action with `arc.ActionUse(mw...)`.
+
+## React 19 `useOptimistic` and `usePendingActions`
+
+Inside `startTransition(async () => { addOptimistic(...); await create.submit(...); })`, `arc` commits the revalidated loader state before `submit` resolves, so `useOptimistic` transitions smoothly to confirmed server data and reverts automatically on `422`/`500`. Use `usePendingActions()` to read in-flight `{ id, name, payload }` mutations from sibling components such as navigation sidebars.
+
 ## Progressive Enhancement (No JS)
 
-`<Form action="tasks.create">` renders a standard `<form method="POST" action="/_arc/action/tasks.create">`. With JavaScript disabled, Go decodes `application/x-www-form-urlencoded` fields (including checkboxes and numbers), runs the exact same action, and replies with `303 See Other`.
+`<Form action="tasks.create">` renders a standard `<form method="POST" action="/_arc/action/tasks.create">`. With JavaScript disabled, Go decodes `application/x-www-form-urlencoded` or `multipart/form-data` fields (including checkboxes, numbers, and files), runs the exact same action, applies response cookies/headers, and replies with `303 See Other`.

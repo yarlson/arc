@@ -44,6 +44,12 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 	if t == nil {
 		return "unknown"
 	}
+	if t == fileHeaderSliceType {
+		return "File[]"
+	}
+	if t == fileHeaderPtrType {
+		return "File | null"
+	}
 	if t.Kind() == reflect.Pointer {
 		return e.tsType(t.Elem()) + " | null"
 	}
@@ -221,7 +227,10 @@ func (a *App) WriteTypes(w io.Writer) error {
 
 	var paths []string
 	for _, rt := range a.routes {
-		if p := patternTSPath(rt.Pattern); !rt.IsLayout && !slices.Contains(paths, p) {
+		if rt.Pattern == "" || rt.IsLayout {
+			continue
+		}
+		if p := patternTSPath(rt.Pattern); !slices.Contains(paths, p) {
 			paths = append(paths, p)
 		}
 	}

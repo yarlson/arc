@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -14,10 +16,11 @@ import (
 	"strings"
 )
 
-// UserError is an explicit user-facing action error whose message is safe to
-// return to clients with HTTP 422.
+// UserError is an explicit user-facing action error whose message (and optional
+// per-field validation messages) is safe to return to clients with HTTP 422.
 type UserError struct {
 	Message string
+	Fields  map[string]string
 }
 
 func (e *UserError) Error() string { return e.Message }
@@ -27,34 +30,71 @@ func ActionError(message string) error {
 	return &UserError{Message: message}
 }
 
+// ActionFieldErrors creates an explicit user-facing 422 validation error with
+// per-field error messages keyed by form/JSON field name.
+func ActionFieldErrors(message string, fields map[string]string) error {
+	if message == "" {
+		message = "validation failed"
+	}
+	var copied map[string]string
+	if len(fields) > 0 {
+		copied = maps.Clone(fields)
+	}
+	return &UserError{Message: message, Fields: copied}
+}
+
+// ActionOption configures an Action registration.
+type ActionOption func(*actionConfig)
+
+type actionConfig struct {
+	middleware []func(http.Handler) http.Handler
+}
+
+// ActionUse attaches standard net/http middleware to an individual action.
+func ActionUse(mw ...func(http.Handler) http.Handler) ActionOption {
+	return func(c *actionConfig) {
+		for _, fn := range mw {
+			if fn != nil {
+				c.middleware = append(c.middleware, fn)
+			}
+		}
+	}
+}
+
 type registeredAction struct {
-	name    string
-	inType  reflect.Type
-	outType reflect.Type
-	invoke  func(ctx context.Context, r *http.Request) (any, error)
-	source  string
+	name       string
+	inType     reflect.Type
+	outType    reflect.Type
+	invoke     func(ctx context.Context, w *Responder, r *http.Request) (any, error)
+	middleware []func(http.Handler) http.Handler
+	source     string
 }
 
 // Action registers a named, typed server mutation exposed at POST /_arc/action/{name}.
-func Action[In, Out any](app *App, name string, fn func(context.Context, *http.Request, In) (Out, error)) {
+func Action[In, Out any](app *App, name string, fn func(context.Context, *Responder, *http.Request, In) (Out, error), opts ...ActionOption) {
 	if name == "" {
 		panic("arc: action name must not be empty")
 	}
 	if _, exists := app.actionsByName[name]; exists {
 		panic("arc: duplicate action name: " + name)
 	}
+	var cfg actionConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	reg := registeredAction{
 		name:    name,
 		inType:  reflect.TypeFor[In](),
 		outType: reflect.TypeFor[Out](),
-		invoke: func(ctx context.Context, r *http.Request) (any, error) {
+		invoke: func(ctx context.Context, w *Responder, r *http.Request) (any, error) {
 			var in In
 			if err := decodeActionInput(r, &in, app.maxActionBytes); err != nil {
 				return nil, err
 			}
-			return fn(ctx, r, in)
+			return fn(ctx, w, r, in)
 		},
-		source: callerSource(2),
+		middleware: cfg.middleware,
+		source:     callerSource(2),
 	}
 	app.actions = append(app.actions, reg)
 	app.actionsByName[name] = reg
@@ -82,7 +122,57 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	out, err := invokeAction(act, r)
+	resp := newResponder()
+
+	run := func(w http.ResponseWriter, r *http.Request) {
+		a.executeAction(w, r, act, resp)
+	}
+
+	totalMW := len(a.actionMiddleware) + len(act.middleware)
+	if totalMW == 0 {
+		run(w, r)
+		return
+	}
+	mw := make([]func(http.Handler) http.Handler, 0, totalMW)
+	mw = append(mw, a.actionMiddleware...)
+	mw = append(mw, act.middleware...)
+
+	if !wantsNDJSON(r) {
+		wrapMiddleware(http.HandlerFunc(run), mw).ServeHTTP(w, r)
+		return
+	}
+	nw := &ndjsonRedirectWriter{w: w}
+	wrapped := wrapMiddleware(http.HandlerFunc(func(innerW http.ResponseWriter, r *http.Request) {
+		nw.passed = true
+		run(innerW, r)
+	}), mw)
+	wrapped.ServeHTTP(nw, r)
+}
+
+func (a *App) executeAction(w http.ResponseWriter, r *http.Request, act registeredAction, resp *Responder) {
+	var finish func(error)
+	if a.hooks.OnAction != nil {
+		var nextCtx context.Context
+		nextCtx, finish = a.hooks.OnAction(r.Context(), ActionEvent{
+			Name:   act.name,
+			Path:   r.URL.Path,
+			NDJSON: wantsNDJSON(r),
+		})
+		if nextCtx != nil {
+			r = r.WithContext(nextCtx)
+		}
+	}
+	// Clean up multipart temp files on the final r (middleware or OnAction may
+	// have shallow-copied r via r.WithContext before ParseMultipartForm ran).
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	out, err := invokeAction(act, resp, r)
+	if finish != nil {
+		finish(err)
+	}
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -101,19 +191,24 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid redirect target", http.StatusBadRequest)
 				return
 			}
-			a.writeActionResponse(w, r, nil, target, redir.Code)
+			a.writeActionResponse(w, r, resp, nil, target, redir.Code)
 			return
 		}
 		var userErr *UserError
 		if errors.As(err, &userErr) {
+			resp.apply(w.Header())
 			if wantsNDJSON(r) {
 				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 				w.WriteHeader(http.StatusUnprocessableEntity)
-				_ = json.NewEncoder(w).Encode(map[string]any{
+				frame := map[string]any{
 					"kind":  "action",
 					"ok":    false,
 					"error": userErr.Message,
-				})
+				}
+				if len(userErr.Fields) > 0 {
+					frame["fields"] = userErr.Fields
+				}
+				_ = json.NewEncoder(w).Encode(frame)
 				return
 			}
 			http.Error(w, userErr.Message, http.StatusUnprocessableEntity)
@@ -142,12 +237,12 @@ func (a *App) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.writeActionResponse(w, r, out, "", http.StatusSeeOther)
+	a.writeActionResponse(w, r, resp, out, "", http.StatusSeeOther)
 }
 
 // invokeAction turns a panic in the action handler into an error, so the
 // client gets the same 500 response as for a returned error.
-func invokeAction(act registeredAction, r *http.Request) (out any, err error) {
+func invokeAction(act registeredAction, resp *Responder, r *http.Request) (out any, err error) {
 	defer func() {
 		rec := recover()
 		if rec == nil {
@@ -158,10 +253,11 @@ func invokeAction(act registeredAction, r *http.Request) (out any, err error) {
 		}
 		err = &panicError{value: rec, stack: debug.Stack()}
 	}()
-	return act.invoke(r.Context(), r)
+	return act.invoke(r.Context(), resp, r)
 }
 
-func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, out any, redirectTo string, status int) {
+func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, resp *Responder, out any, redirectTo string, status int) {
+	resp.apply(w.Header())
 	if !wantsNDJSON(r) {
 		target := redirectTo
 		if target == "" {
@@ -215,6 +311,7 @@ func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, out an
 	revalReq.RequestURI = revalPath
 	revalReq.Body = http.NoBody
 	revalReq.ContentLength = 0
+	resp.applyCookiesToRequest(revalReq)
 
 	_, pattern := a.pageMux.Handler(revalReq)
 	if pattern == "" {
@@ -255,6 +352,8 @@ func safeRefererPath(r *http.Request) string {
 	return "/"
 }
 
+const maxMultipartMemory int64 = 10 << 20 // 10 MiB before spilling to temp files
+
 func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error {
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
@@ -273,7 +372,8 @@ func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error 
 	}
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(maxMemory); err != nil {
+		memLimit := min(maxMemory, maxMultipartMemory)
+		if err := r.ParseMultipartForm(memLimit); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				return err
@@ -290,7 +390,54 @@ func decodeActionInput[In any](r *http.Request, dst *In, maxMemory int64) error 
 		}
 	}
 
-	return decodeFormValues(r.PostForm, dst)
+	if err := decodeFormValues(r.PostForm, dst); err != nil {
+		return err
+	}
+	if r.MultipartForm != nil {
+		decodeMultipartFiles(r.MultipartForm, dst)
+	}
+	return nil
+}
+
+var (
+	fileHeaderPtrType   = reflect.TypeFor[*multipart.FileHeader]()
+	fileHeaderSliceType = reflect.TypeFor[[]*multipart.FileHeader]()
+)
+
+func decodeMultipartFiles(form *multipart.Form, dst any) {
+	if form == nil || len(form.File) == 0 {
+		return
+	}
+	v := reflect.ValueOf(dst)
+	if v.Kind() != reflect.Pointer || v.IsNil() {
+		return
+	}
+	elem := v.Elem()
+	if elem.Kind() != reflect.Struct {
+		return
+	}
+	t := elem.Type()
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		key := jsonFieldName(field)
+		if key == "-" {
+			continue
+		}
+		files := form.File[key]
+		if len(files) == 0 {
+			continue
+		}
+		fv := elem.Field(i)
+		switch fv.Type() {
+		case fileHeaderPtrType:
+			fv.Set(reflect.ValueOf(files[0]))
+		case fileHeaderSliceType:
+			fv.Set(reflect.ValueOf(files))
+		}
+	}
 }
 
 func decodeFormValues(values url.Values, dst any) error {
@@ -306,6 +453,9 @@ func decodeFormValues(values url.Values, dst any) error {
 	for i := range t.NumField() {
 		field := t.Field(i)
 		if !field.IsExported() {
+			continue
+		}
+		if field.Type == fileHeaderPtrType || field.Type == fileHeaderSliceType {
 			continue
 		}
 		key := jsonFieldName(field)

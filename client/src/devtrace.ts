@@ -1,6 +1,6 @@
 import type { DeferFrame } from "./defer.js";
 
-export type DevRequestKind = "document" | "navigation" | "revalidate" | "action";
+export type DevRequestKind = "document" | "navigation" | "revalidate" | "action" | "prefetch";
 
 /** One server round trip as recorded for the dev tools. Times are performance.now() milliseconds. */
 export interface DevRequest {
@@ -27,10 +27,48 @@ function changed(): void {
   for (const listener of listeners) listener();
 }
 
+function summarizeValue(v: unknown): unknown {
+  if (typeof File !== "undefined" && v instanceof File) {
+    return { file: v.name, size: v.size, type: v.type || undefined };
+  }
+  if (typeof Blob !== "undefined" && v instanceof Blob) {
+    return { blob: true, size: v.size, type: v.type || undefined };
+  }
+  return v;
+}
+
+/** Summarizes FormData, URLSearchParams, and File entries safely for JSON display. */
+export function summarizePayload(payload: unknown): unknown {
+  if (typeof FormData !== "undefined" && payload instanceof FormData) {
+    const out: Record<string, unknown> = {};
+    payload.forEach((v, k) => {
+      const item = summarizeValue(v);
+      if (Object.hasOwn(out, k)) {
+        const prev = out[k];
+        out[k] = Array.isArray(prev) ? [...prev, item] : [prev, item];
+      } else {
+        out[k] = item;
+      }
+    });
+    return out;
+  }
+  if (payload instanceof URLSearchParams) {
+    return Object.fromEntries(payload);
+  }
+  return summarizeValue(payload);
+}
+
 /** Records requests while the server runs in dev mode. Only the dev tools use it. */
 export const devTrace = {
   start(kind: DevRequestKind, target: string, payload?: unknown): DevRequest {
-    const req: DevRequest = { id: nextID++, kind, target, start: performance.now(), payload, defers: [] };
+    const req: DevRequest = {
+      id: nextID++,
+      kind,
+      target,
+      start: performance.now(),
+      payload: payload === undefined ? undefined : summarizePayload(payload),
+      defers: [],
+    };
     requests = [...requests.slice(-(MAX_REQUESTS - 1)), req];
     changed();
     return req;
