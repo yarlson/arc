@@ -452,6 +452,10 @@ function applyHead(head: ArcHead, prevHead?: ArcHead): void {
     html.removeAttribute("class");
   }
 
+  for (const existing of document.head.querySelectorAll('[data-arc-head="1"]')) {
+    existing.remove();
+  }
+
   setHeadTag('meta[name="description"]', metaTag("name", "description"), "content", head.description);
   setHeadTag('meta[name="robots"]', metaTag("name", "robots"), "content", head.robots);
   setHeadTag(
@@ -471,9 +475,6 @@ function applyHead(head: ArcHead, prevHead?: ArcHead): void {
   setHeadTag('meta[property="og:image"]', metaTag("property", "og:image"), "content", head.ogImage);
   setHeadTag('meta[name="twitter:card"]', metaTag("name", "twitter:card"), "content", head.twitterCard);
 
-  for (const existing of document.head.querySelectorAll('[data-arc-head="1"]')) {
-    existing.remove();
-  }
   if (head.meta) {
     for (const tag of head.meta) {
       if (!tag.name && !tag.property) continue;
@@ -750,6 +751,10 @@ export function ArcProvider({
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  const appliedHeadRef = useRef<ArcHead | null>(null);
+  if (appliedHeadRef.current === null) {
+    appliedHeadRef.current = resolveHead(state.chain, state.headByID);
+  }
   const navAbortRef = useRef<AbortController | null>(null);
   const navSeqRef = useRef(0);
   const updateSeqRef = useRef(0);
@@ -879,12 +884,18 @@ export function ArcProvider({
         }
         return next;
       };
-      const prevHead = resolveHead(stateRef.current.chain, stateRef.current.headByID);
+      const prevHead = appliedHeadRef.current ?? resolveHead(stateRef.current.chain, stateRef.current.headByID);
       const headByID = mergeHeads(stateRef.current.headByID);
       if (frame.heads) {
-        applyHead(resolveHead(frame.chain, headByID), prevHead);
+        let nextHead = resolveHead(frame.chain, headByID);
+        if (routeError && !nextHead.title && frame.title) {
+          nextHead = { ...nextHead, title: frame.title };
+        }
+        applyHead(nextHead, prevHead);
+        appliedHeadRef.current = nextHead;
       } else if (frame.title) {
         document.title = frame.title;
+        appliedHeadRef.current = { ...prevHead, title: frame.title };
       }
       if (history !== "none" && typeof window !== "undefined" && window.history) {
         if (history === "replace") {

@@ -163,9 +163,11 @@ func (a *App) Handler() http.Handler {
 			probe := &responseProbe{header: make(http.Header)}
 			h.ServeHTTP(probe, r)
 			if probe.code == http.StatusNotFound {
-				if pf, ok := a.publicFiles[r.URL.Path]; ok {
-					a.servePublicFile(w, r, pf)
-					return
+				if strings.Count(r.URL.EscapedPath(), "/") == strings.Count(r.URL.Path, "/") {
+					if pf, ok := a.publicFiles[r.URL.Path]; ok {
+						a.servePublicFile(w, r, pf)
+						return
+					}
 				}
 				if notFoundHandler != nil {
 					notFoundHandler.ServeHTTP(w, r)
@@ -188,7 +190,7 @@ func (a *App) Handler() http.Handler {
 	}
 	inner := root
 	root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := &afterQueue{app: a, path: r.URL.Path}
+		q := newAfterQueue(a, r.URL.Path)
 		inner.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), afterQueueKey{}, q)))
 		q.flush()
 	})
@@ -588,7 +590,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 			stream.closeWhenDone()
 			rc := http.NewResponseController(w)
 			enc := json.NewEncoder(w)
-			frame := a.errorFramePayload(r, res, a.statusErrorPayload(err, statusErr))
+			frame := a.errorFramePayload(r, res, statusErr.Status, a.statusErrorPayload(err, statusErr))
 			if err := enc.Encode(frame); err != nil {
 				return
 			}
@@ -602,7 +604,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "error", "error": withSnippet(f)})
 			_ = http.NewResponseController(w).Flush()
 		} else {
-			_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, map[string]any{
+			_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, http.StatusInternalServerError, map[string]any{
 				"status":  http.StatusInternalServerError,
 				"message": "loader error",
 				"route":   f.Route,
@@ -647,6 +649,10 @@ type headPayload struct {
 func headPayloads(heads map[string]Head) map[string]headPayload {
 	out := make(map[string]headPayload, len(heads))
 	for id, h := range heads {
+		var jsonLD any
+		if hasJSONLD(h.JSONLD) {
+			jsonLD = h.JSONLD
+		}
 		out[id] = headPayload{
 			Title:         h.Title,
 			TitleTemplate: h.TitleTemplate,
@@ -664,7 +670,7 @@ func headPayloads(heads map[string]Head) map[string]headPayload {
 			HTMLClass:     h.HTMLClass,
 			Meta:          h.Meta,
 			Links:         h.Links,
-			JSONLD:        h.JSONLD,
+			JSONLD:        jsonLD,
 		}
 	}
 	return out
@@ -702,11 +708,13 @@ func (a *App) initPayload(r *http.Request, res chainResult, frame bool, routeErr
 	return p
 }
 
-func (a *App) errorFramePayload(r *http.Request, res chainResult, routeErr any) map[string]any {
+func (a *App) errorFramePayload(r *http.Request, res chainResult, status int, routeErr any) map[string]any {
 	p := a.initPayload(r, res, false, routeErr)
 	p["kind"] = "error"
 	if res.head.Title != "" {
 		p["title"] = res.head.Title
+	} else if status != 0 {
+		p["title"] = fmt.Sprintf("%d %s", status, http.StatusText(status))
 	}
 	return p
 }
@@ -761,12 +769,15 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
 	}
 	var jsonLD template.JS
-	if head.JSONLD != nil {
+	if hasJSONLD(head.JSONLD) {
 		jsonLD, err = safeScriptJSON(head.JSONLD)
 		if err != nil {
 			stream.abort()
 			http.Error(w, "failed to serialize head metadata", http.StatusInternalServerError)
 			return
+		}
+		if strings.TrimSpace(string(jsonLD)) == "null" {
+			jsonLD = ""
 		}
 	}
 	lang := head.Lang

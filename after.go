@@ -3,25 +3,48 @@ package arc
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime/debug"
 	"sync"
+	"time"
 )
 
 type afterTask struct {
-	fn     func(context.Context)
-	values context.Context
-	source string
+	fn       func(context.Context)
+	values   context.Context
+	source   string
+	routeIdx int
 }
 
 type afterQueue struct {
-	app   *App
-	path  string
-	mu    sync.Mutex
-	tasks []afterTask
-	ran   bool
+	app         *App
+	path        string
+	mu          sync.Mutex
+	tasks       []afterTask
+	maxRouteIdx int
+	ran         bool
 }
 
 type afterQueueKey struct{}
+
+// afterContext pairs the background cancellation lifetime of afterTracker with
+// request context values while hiding internal loader stream keys so arc.Async
+// cannot touch a closed deferStream from a post-response task.
+type afterContext struct {
+	cancelParent context.Context
+	values       context.Context
+}
+
+func (c afterContext) Deadline() (time.Time, bool) { return c.cancelParent.Deadline() }
+func (c afterContext) Done() <-chan struct{}       { return c.cancelParent.Done() }
+func (c afterContext) Err() error                  { return c.cancelParent.Err() }
+func (c afterContext) Value(key any) any {
+	switch key.(type) {
+	case streamKey, routeKey, routeIdxKey, routeCancelCtxKey:
+		return nil
+	}
+	return c.values.Value(key)
+}
 
 type afterTracker struct {
 	mu     sync.Mutex
@@ -39,13 +62,18 @@ func newAfterTracker() *afterTracker {
 	}
 }
 
-func (t *afterTracker) add(n int) {
+func (t *afterTracker) add(n int) context.Context {
 	t.mu.Lock()
 	if t.active == 0 {
+		if t.ctx == nil || t.ctx.Err() != nil {
+			t.ctx, t.cancel = context.WithCancel(context.Background())
+		}
 		t.idle = make(chan struct{})
 	}
 	t.active += n
+	ctx := t.ctx
 	t.mu.Unlock()
+	return ctx
 }
 
 func (t *afterTracker) done() {
@@ -56,6 +84,15 @@ func (t *afterTracker) done() {
 		t.idle = nil
 	}
 	t.mu.Unlock()
+}
+
+func (t *afterTracker) cancelAll() {
+	t.mu.Lock()
+	cancel := t.cancel
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (t *afterTracker) wait(ctx context.Context) error {
@@ -74,43 +111,78 @@ func (t *afterTracker) wait(ctx context.Context) error {
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			t.cancel()
+			t.mu.Lock()
+			if t.active == 0 {
+				t.mu.Unlock()
+				return nil
+			}
+			cancel := t.cancel
+			t.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
 			return ctx.Err()
 		}
 	}
 }
 
+func newAfterQueue(app *App, path string) *afterQueue {
+	return &afterQueue{
+		app:         app,
+		path:        path,
+		maxRouteIdx: math.MaxInt,
+	}
+}
+
+func (q *afterQueue) setMaxRouteIdx(maxIdx int) {
+	q.mu.Lock()
+	if maxIdx < q.maxRouteIdx {
+		q.maxRouteIdx = maxIdx
+	}
+	q.mu.Unlock()
+}
+
 func (q *afterQueue) enqueue(task afterTask) {
 	q.mu.Lock()
+	if task.routeIdx > q.maxRouteIdx {
+		q.mu.Unlock()
+		return
+	}
 	if !q.ran {
 		q.tasks = append(q.tasks, task)
 		q.mu.Unlock()
 		return
 	}
+	parentCtx := q.app.after.add(1)
 	q.mu.Unlock()
-	q.app.after.add(1)
-	go q.app.runAfterTask(q, task)
+	go q.app.runAfterTask(q, parentCtx, task)
 }
 
 func (q *afterQueue) flush() {
 	q.mu.Lock()
 	q.ran = true
-	tasks := q.tasks
+	var ready []afterTask
+	for _, task := range q.tasks {
+		if task.routeIdx <= q.maxRouteIdx {
+			ready = append(ready, task)
+		}
+	}
 	q.tasks = nil
-	q.mu.Unlock()
-	if len(tasks) == 0 {
+	if len(ready) == 0 {
+		q.mu.Unlock()
 		return
 	}
-	q.app.after.add(len(tasks))
-	for _, task := range tasks {
-		go q.app.runAfterTask(q, task)
+	parentCtx := q.app.after.add(len(ready))
+	q.mu.Unlock()
+	for _, task := range ready {
+		go q.app.runAfterTask(q, parentCtx, task)
 	}
 }
 
-func (a *App) runAfterTask(q *afterQueue, task afterTask) {
+func (a *App) runAfterTask(q *afterQueue, parentCtx context.Context, task afterTask) {
 	defer a.after.done()
-	taskCtx := valueOnlyContext{
-		cancelParent: a.after.ctx,
+	taskCtx := afterContext{
+		cancelParent: parentCtx,
 		values:       task.values,
 	}
 	defer func() {
@@ -147,10 +219,15 @@ func After(ctx context.Context, fn func(context.Context)) {
 	if !ok || q == nil {
 		panic("arc.After must be called inside an arc request context")
 	}
+	routeIdx := -1
+	if idx, ok := ctx.Value(routeIdxKey{}).(int); ok {
+		routeIdx = idx
+	}
 	q.enqueue(afterTask{
-		fn:     fn,
-		values: ctx,
-		source: callerSource(2),
+		fn:       fn,
+		values:   context.WithoutCancel(ctx),
+		source:   callerSource(2),
+		routeIdx: routeIdx,
 	})
 }
 

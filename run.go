@@ -39,6 +39,15 @@ func WithShutdownTimeout(d time.Duration) Option {
 func (a *App) Run(addr string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			stop()
+		case <-done:
+		}
+	}()
 	return a.RunContext(ctx, addr)
 }
 
@@ -78,16 +87,22 @@ func (a *App) RunContext(ctx context.Context, addr string) error {
 		return a.Wait(shutdownCtx)
 	}
 
+	handler := a.Handler()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	a.logger.Info("arc: listening", "addr", ln.Addr().String(), "dev", a.devMode())
+	connCtx, cancelConns := context.WithCancel(context.Background())
+	defer cancelConns()
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           a.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return connCtx
+		},
 	}
 
 	serveErr := make(chan error, 1)
@@ -110,10 +125,15 @@ func (a *App) RunContext(ctx context.Context, addr string) error {
 		defer cancel()
 		shutdownErr := srv.Shutdown(shutdownCtx)
 		if shutdownErr != nil {
+			cancelConns()
+			a.after.cancelAll()
 			_ = srv.Close()
 		}
 		<-serveErr
 		waitErr := a.Wait(shutdownCtx)
+		if shutdownErr != nil && errors.Is(waitErr, shutdownCtx.Err()) {
+			return shutdownErr
+		}
 		return errors.Join(shutdownErr, waitErr)
 	}
 }

@@ -2,6 +2,7 @@ package arc_test
 
 import (
 	"context"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -197,5 +198,62 @@ func TestWithAssetsServesEmbeddedPublicFilesWithETagAndRespectsRoutePrecedence(t
 		if !strings.Contains(rec.Body.String(), `"chain":["notFound"]`) {
 			t.Fatalf("GET %s: expected NotFoundPage fallback, got %s", blocked, rec.Body.String())
 		}
+	}
+}
+
+func TestWithAssetsPublicFilesSecurityAndEdgeCases(t *testing.T) {
+	fsys := fstest.MapFS{
+		".vite/manifest.json": &fstest.MapFile{
+			Data: []byte(`{"src/main.tsx":{"file":"assets/main-abc.js","isEntry":true}}`),
+		},
+		"assets/main-abc.js": &fstest.MapFile{Data: []byte(`console.log("ok")`)},
+		"images/og.png":      &fstest.MapFile{Data: []byte("STATIC-OG")},
+		"webhook":            &fstest.MapFile{Data: []byte("STATIC-WEBHOOK")},
+		"favicon.ico":        &fstest.MapFile{Data: []byte("ICO")},
+		"link.txt":           &fstest.MapFile{Data: []byte("SYMLINK"), Mode: fs.ModeSymlink | 0o777},
+	}
+
+	app := arc.New(arc.WithAssets(fsys))
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	app.Handle("GET /images/og.png", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}))
+	app.Handle("POST /webhook", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+
+	// 1. Encoded slash (%2F) must NOT bypass explicit route precedence on /images/og.png.
+	encRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(encRec, httptest.NewRequest("GET", "http://example.com/images%2Fog.png", nil))
+	if encRec.Code != http.StatusNotFound || strings.Contains(encRec.Body.String(), "STATIC-OG") {
+		t.Fatalf("encoded slash bypassed route precedence: code=%d body=%q", encRec.Code, encRec.Body.String())
+	}
+
+	// 2. Symlink entry is excluded from public files.
+	symRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(symRec, httptest.NewRequest("GET", "http://example.com/link.txt", nil))
+	if symRec.Code != http.StatusNotFound {
+		t.Fatalf("symlink must not be served: code=%d", symRec.Code)
+	}
+
+	// 3. GET on POST-only route preserves 405 Method Not Allowed instead of serving public file.
+	mRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(mRec, httptest.NewRequest("GET", "http://example.com/webhook", nil))
+	if mRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 Method Not Allowed, got %d body=%q", mRec.Code, mRec.Body.String())
+	}
+
+	// 4. Public files work even without NotFoundPage registered, while unknown paths return standard 404.
+	favRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(favRec, httptest.NewRequest("GET", "http://example.com/favicon.ico", nil))
+	if favRec.Code != http.StatusOK || favRec.Body.String() != "ICO" {
+		t.Fatalf("expected 200 ICO without NotFoundPage, got %d %q", favRec.Code, favRec.Body.String())
+	}
+	missRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(missRec, httptest.NewRequest("GET", "http://example.com/missing", nil))
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("expected standard 404, got %d", missRec.Code)
 	}
 }

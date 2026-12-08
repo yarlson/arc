@@ -189,6 +189,9 @@ func RunLoader[T any](
 
 	rec := httptest.NewRecorder()
 	app.Handler().ServeHTTP(rec, muxReq)
+	if err := app.Wait(t.Context()); err != nil {
+		t.Fatalf("arctest.RunLoader: wait after tasks: %v", err)
+	}
 
 	var defers []DeferFrame
 	if strings.Contains(rec.Header().Get("Content-Type"), "application/x-ndjson") && rec.Body.Len() > 0 {

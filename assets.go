@@ -126,18 +126,20 @@ func (a *App) servePublicFile(w http.ResponseWriter, r *http.Request, pf publicF
 		http.NotFound(w, r)
 		return
 	}
+	var rs io.ReadSeeker
+	if seeker, ok := f.(io.ReadSeeker); ok {
+		rs = seeker
+	} else {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		rs = bytes.NewReader(data)
+	}
 	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	w.Header().Set("ETag", pf.etag)
-	if rs, ok := f.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, info.Name(), info.ModTime(), rs)
-		return
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	http.ServeContent(w, r, info.Name(), info.ModTime(), bytes.NewReader(data))
+	http.ServeContent(w, r, info.Name(), info.ModTime(), rs)
 }
 
 // WithDevServer configures Vite dev server HMR asset URLs for local development.

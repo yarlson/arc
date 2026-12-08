@@ -174,3 +174,58 @@ func TestRunContextBindErrorAndShutdownTimeout(t *testing.T) {
 	}
 	<-afterCanceled
 }
+
+func TestRunContextHandlerTimeoutAndAlreadyCanceledContext(t *testing.T) {
+	// 1. Already-canceled context returns nil without binding an occupied port.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	app0 := arc.New(arc.WithLogger(slog.New(slog.DiscardHandler)))
+	if err := app0.RunContext(canceledCtx, occupied.Addr().String()); err != nil {
+		t.Fatalf("expected nil for already-canceled context, got %v", err)
+	}
+
+	// 2. Stuck HTTP handler past WithShutdownTimeout triggers forced connection context cancel and returns DeadlineExceeded.
+	addrCh := make(chan string, 1)
+	inHandler := make(chan struct{})
+	handlerCanceled := make(chan struct{})
+
+	app := arc.New(
+		arc.WithLogger(slog.New(&listenNotifyHandler{addrCh: addrCh})),
+		arc.WithShutdownTimeout(30*time.Millisecond),
+	)
+	app.Handle("GET /hang", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inHandler)
+		<-r.Context().Done()
+		close(handlerCanceled)
+	}))
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- app.RunContext(runCtx, "127.0.0.1:0")
+	}()
+
+	addr := <-addrCh
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	go func() {
+		resp, err := client.Get("http://" + addr + "/hang")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	<-inHandler
+	cancelRun()
+
+	err = <-runDone
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for stuck HTTP handler, got %v", err)
+	}
+	<-handlerCanceled
+}

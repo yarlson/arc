@@ -2811,4 +2811,128 @@ describe("rich head, TitleTemplate, and managed head tags", () => {
     expect(text).toContain("Social desc");
     await app.unmount();
   });
+
+  test("applyHead preserves standard tag when prior route used Head.Meta, cleans html attrs across suspended transitions, and applies error title fallback", async () => {
+    document.head.innerHTML = `<meta data-arc-head="1" name="robots" content="noindex">`;
+    document.documentElement.setAttribute("lang", "en");
+    document.documentElement.removeAttribute("dir");
+    document.documentElement.removeAttribute("class");
+
+    let releaseSuspend!: () => void;
+    const suspendGate = new Promise<void>((resolve) => {
+      releaseSuspend = resolve;
+    });
+    let suspendedOnce = false;
+    function SuspendedArPage() {
+      if (!suspendedOnce) {
+        throw suspendGate;
+      }
+      return <span>AR</span>;
+    }
+
+    function Root() {
+      return (
+        <div>
+          <Link data-testid="to-std" to="/std">Std</Link>
+          <Link data-testid="to-ar" to="/ar">Ar</Link>
+          <Link data-testid="to-plain" to="/plain">Plain</Link>
+          <Link data-testid="to-401" to="/auth">Auth</Link>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/std") {
+        return ndjson({
+          kind: "init",
+          url: "/std",
+          chain: ["root", "std"],
+          matches: [{ id: "std", data: {} }],
+          heads: { std: { robots: "index, follow" } },
+        });
+      }
+      if (url === "/ar") {
+        return ndjson({
+          kind: "init",
+          url: "/ar",
+          chain: ["root", "ar"],
+          matches: [{ id: "ar", data: {} }],
+          heads: { ar: { lang: "ar", dir: "rtl", htmlClass: "rtl-page" } },
+        });
+      }
+      if (url === "/plain") {
+        return ndjson({
+          kind: "init",
+          url: "/plain",
+          chain: ["root", "plain"],
+          matches: [{ id: "plain", data: {} }],
+          heads: {},
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          kind: "error",
+          url: "/auth",
+          chain: ["root", "auth"],
+          matches: [],
+          heads: {},
+          title: "401 Unauthorized",
+          error: { status: 401, message: "sign in", route: "auth" },
+        }) + "\n",
+        { status: 401, headers: { "Content-Type": "application/x-ndjson; charset=utf-8" } }
+      );
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: Root,
+          start: () => null,
+          std: () => null,
+          ar: SuspendedArPage,
+          plain: () => null,
+          auth: () => null,
+        })}
+        initialPayload={{
+          url: "/",
+          chain: ["root", "start"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "start", data: {} },
+          ],
+          heads: {
+            start: { meta: [{ name: "robots", content: "noindex" }] },
+          },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Navigating from Head.Meta(robots) -> Head.Robots must NOT delete the new robots tag.
+    await app.click("to-std");
+    const robots = document.head.querySelector('meta[name="robots"]');
+    expect(robots?.getAttribute("content")).toBe("index, follow");
+    expect(robots?.hasAttribute("data-arc-head")).toBe(false);
+
+    // 2. Start suspended transition to /ar (applies lang/dir/htmlClass to DOM immediately), then navigate to /plain before /ar commits.
+    await app.click("to-ar");
+    expect(document.documentElement.getAttribute("lang")).toBe("ar");
+    expect(document.documentElement.getAttribute("dir")).toBe("rtl");
+    expect(document.documentElement.classList.contains("rtl-page")).toBe(true);
+
+    await app.click("to-plain");
+    expect(document.documentElement.getAttribute("lang")).toBe("en");
+    expect(document.documentElement.hasAttribute("dir")).toBe(false);
+    expect(document.documentElement.classList.contains("rtl-page")).toBe(false);
+
+    // 3. Empty-title 401 error frame falls back to server-provided status title matching SSR.
+    await app.click("to-401");
+    expect(document.title).toBe("401 Unauthorized");
+
+    suspendedOnce = true;
+    releaseSuspend();
+    await app.unmount();
+  });
 });

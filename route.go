@@ -1,7 +1,9 @@
 package arc
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -333,6 +335,9 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		if stream != nil {
 			stream.setMaxRouteIdx(start - 1)
 		}
+		if q, ok := r.Context().Value(afterQueueKey{}).(*afterQueue); ok && q != nil {
+			q.setMaxRouteIdx(start - 1)
+		}
 		for j := start; j < len(routeCancels); j++ {
 			if routeCancels[j] != nil {
 				routeCancels[j]()
@@ -564,7 +569,7 @@ func resolveHead(heads []Head) Head {
 			}
 			linksList = append(linksList, link)
 		}
-		if next.JSONLD != nil {
+		if hasJSONLD(next.JSONLD) {
 			base.JSONLD = next.JSONLD
 		}
 	}
@@ -575,4 +580,20 @@ func resolveHead(heads []Head) Head {
 		base.Links = linksList
 	}
 	return base
+}
+
+func hasJSONLD(v any) bool {
+	if v == nil {
+		return false
+	}
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return !rv.IsNil()
+	}
+	return true
 }

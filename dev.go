@@ -163,7 +163,7 @@ func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON 
 			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 			w.WriteHeader(statusErr.Status)
 			enc := json.NewEncoder(w)
-			if encErr := enc.Encode(a.errorFramePayload(r, res, errPayload)); encErr != nil {
+			if encErr := enc.Encode(a.errorFramePayload(r, res, statusErr.Status, errPayload)); encErr != nil {
 				return
 			}
 			_ = rc.Flush()
@@ -187,7 +187,7 @@ func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON 
 			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 			w.WriteHeader(http.StatusInternalServerError)
 			enc := json.NewEncoder(w)
-			if encErr := enc.Encode(a.errorFramePayload(r, res, errPayload)); encErr != nil {
+			if encErr := enc.Encode(a.errorFramePayload(r, res, http.StatusInternalServerError, errPayload)); encErr != nil {
 				return
 			}
 			_ = rc.Flush()
@@ -208,7 +208,7 @@ func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON 
 	if isNDJSON {
 		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, f))
+		_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, http.StatusInternalServerError, f))
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

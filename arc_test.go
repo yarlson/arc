@@ -634,3 +634,51 @@ func TestRichHeadTitleTemplateHTMLAttrsMetaLinksAndJSONLD(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadJSONLDTypedNilAndRawMessageSafety(t *testing.T) {
+	type ld struct {
+		Type string `json:"@type"`
+	}
+	app := arc.New(arc.WithEntry("/assets/main.js"))
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{JSONLD: &ld{Type: "WebSite"}}
+	}))
+	arc.Page(app, "/typed-nil", "typedNil", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		var nilLD *ld
+		return arc.Head{Title: "Nil LD", JSONLD: nilLD}
+	}))
+	arc.Page(app, "/raw-null", "rawNull", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{Title: "Raw Null", JSONLD: json.RawMessage(" null ")}
+	}))
+	arc.Page(app, "/raw-xss", "rawXSS", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{JSONLD: json.RawMessage(`{"name":"</script><script>alert(1)</script>"}`)}
+	}))
+
+	// 1. Typed nil and raw "null" preserve parent WebSite JSON-LD on SSR and omit jsonLd on child NDJSON.
+	for _, p := range []string{"/typed-nil", "/raw-null"} {
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com"+p, nil))
+		html := rec.Body.String()
+		if !strings.Contains(html, `"@type":"WebSite"`) {
+			t.Errorf("%s: expected parent JSON-LD preserved:\n%s", p, html)
+		}
+		if strings.Contains(html, `type="application/ld+json">null<`) {
+			t.Errorf("%s: emitted invalid null JSON-LD:\n%s", p, html)
+		}
+	}
+
+	// 2. json.RawMessage containing </script> is safely escaped.
+	xssRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(xssRec, httptest.NewRequest("GET", "http://example.com/raw-xss", nil))
+	if strings.Contains(xssRec.Body.String(), `</script><script>alert(1)`) || !strings.Contains(xssRec.Body.String(), `\u003c/script\u003e`) {
+		t.Fatalf("json.RawMessage not safely escaped:\n%s", xssRec.Body.String())
+	}
+}
