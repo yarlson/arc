@@ -37,11 +37,13 @@ type App struct {
 	devServerURL     string
 	devEntry         string
 	// devGeneration identifies the `arc dev` build that runs this process.
-	devGeneration  string
-	maxActionBytes int64
-	csrf           *http.CrossOriginProtection
-	logger         *slog.Logger
-	hooks          Hooks
+	devGeneration   string
+	maxActionBytes  int64
+	shutdownTimeout time.Duration
+	csrf            *http.CrossOriginProtection
+	logger          *slog.Logger
+	hooks           Hooks
+	after           *afterTracker
 }
 
 // Option configures an App instance.
@@ -125,15 +127,17 @@ func WithLogger(logger *slog.Logger) Option {
 // New constructs an App using Go's standard ServeMux and CrossOriginProtection.
 func New(opts ...Option) *App {
 	a := &App{
-		mux:            http.NewServeMux(),
-		pageMux:        http.NewServeMux(),
-		routesByID:     make(map[string]*Route),
-		actionsByName:  make(map[string]registeredAction),
-		entryJS:        "/assets/entry.js",
-		devEntry:       "src/main.tsx",
-		maxActionBytes: defaultMaxActionBytes,
-		csrf:           http.NewCrossOriginProtection(),
-		logger:         slog.Default(),
+		mux:             http.NewServeMux(),
+		pageMux:         http.NewServeMux(),
+		routesByID:      make(map[string]*Route),
+		actionsByName:   make(map[string]registeredAction),
+		entryJS:         "/assets/entry.js",
+		devEntry:        "src/main.tsx",
+		maxActionBytes:  defaultMaxActionBytes,
+		shutdownTimeout: defaultShutdownTimeout,
+		csrf:            http.NewCrossOriginProtection(),
+		logger:          slog.Default(),
+		after:           newAfterTracker(),
 	}
 	a.mux.HandleFunc("POST /_arc/action/{name}", a.handleAction)
 	for _, opt := range opts {
@@ -182,6 +186,12 @@ func (a *App) Handler() http.Handler {
 	if len(a.middleware) > 0 {
 		root = wrapMiddleware(root, a.middleware)
 	}
+	inner := root
+	root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := &afterQueue{app: a, path: r.URL.Path}
+		inner.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), afterQueueKey{}, q)))
+		q.flush()
+	})
 	return a.csrf.Handler(root)
 }
 

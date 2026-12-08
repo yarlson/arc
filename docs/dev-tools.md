@@ -15,9 +15,9 @@ go tool arc dev
 
 `arc new <dir>` writes `main.go`, `go.mod`, `.gitignore`, and a `web/` frontend with Vite, React 19, a typed page, and an action. It refuses a directory that is not empty. The Go module path defaults to the directory name; if that name is not a valid module path, for example because it contains a space, `arc new` stops and asks for `-module`.
 
-## Run the app: `App.Run`
+## Run the app: `App.Run` and `App.RunContext`
 
-`app.Run(addr)` serves the app and reads its settings from flags or environment variables. Flags win.
+`app.Run(addr)` serves the app until `SIGINT` or `SIGTERM` (draining active requests and `arc.After` tasks within `arc.WithShutdownTimeout`, default `10s`) and reads its settings from flags or environment variables. Use `app.RunContext(ctx, addr)` when your process manages its own lifecycle context. Flags win.
 
 | Flag | Environment | Meaning |
 | :--- | :--- | :--- |
@@ -44,7 +44,7 @@ func main() {
 3. Starts the app on a free loopback port with `-dev /_arc/vite`, and serves it on `-addr` (default `127.0.0.1:8080`). Open that address in the browser.
 4. Polls the module for changed `.go`, `go.mod`, and `go.sum` files (tests excluded), then rebuilds and restarts.
 
-Under `arc dev`, `arcVite` sets Vite's base to `/_arc/vite/`. The proxy on `-addr` sends every request under `/_arc/vite/`, and the HMR websocket, to Vite, and all other requests to the app. Module URLs are relative to the page's origin, so a page opened from another device works when `-addr` binds a LAN interface, and an entry module outside `src/` works too. Files in Vite's `public/` directory are not served; Go does not serve them in production either.
+Under `arc dev`, `arcVite` sets Vite's base to `/_arc/vite/`. The proxy on `-addr` sends every request under `/_arc/vite/`, and the HMR websocket, to Vite, and all other requests to the app. Module URLs are relative to the page's origin, so a page opened from another device works when `-addr` binds a LAN interface, and an entry module outside `src/` works too. In production, `arc.WithAssets` serves embedded files from Vite's `public/` directory (excluding internal files such as `manifest.json` and `index.html`) when no explicit route matches; under `arc dev`, Vite's `public/` files are not proxied automatically.
 
 While the app restarts, the proxy holds incoming requests and sends them on when the new process listens, so the browser never sees a refused connection. After each restart, the browser reloads every loader for the current URL. Component state, such as open drawers, scroll position, and typed form input, stays in place.
 
@@ -107,7 +107,7 @@ The dev tools are active only while the Go server runs in dev mode.
 `ArcProvider` shows an overlay for:
 
 - Go build errors from `arc dev`
-- unexpected 5xx loader, action, and `Defer[T]` failures, with the panic location, the source lines around it, the stack trace, and editor links (explicit 4xx `arc.NotFound`/`arc.Forbidden`/`arc.Error` responses render inside your route error boundary instead of opening the crash overlay)
+- unexpected 5xx loader, action, and `Defer[T]` failures, with the panic location, the source lines around it, the stack trace, and editor links (explicit 4xx `arc.NotFound`/`arc.Unauthorized`/`arc.Forbidden`/`arc.Error` responses render inside your route error boundary instead of opening the crash overlay)
 - render errors in your route components, including a route ID that is missing from `defineRoutes`
 
 Press `Esc` or click outside to close it. The next successful navigation or rebuild clears it.
@@ -123,7 +123,7 @@ An **arc** button appears in the bottom-left corner. It opens a panel with four 
 | routes | the route tree from Go with the active chain, each route's Go type, loader time, path params, and loader data, plus a button that reloads all loaders |
 | network | each page load, soft navigation, prefetch, revalidation, and action, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
 | actions | a log of action calls with input and output, and a form that sends JSON to any registered action, prefilled with the input type's zero value |
-| head | the resolved title, description, canonical URL, and Open Graph tags, a share-card preview, and warnings such as a relative `ogImage` |
+| head | the resolved title (with `TitleTemplate`), SEO, Open Graph, Twitter, `<html>` attributes, custom tags, a share-card preview, and warnings such as a relative `ogImage` |
 
 Source locations open in your editor through Vite's `/__open-in-editor` endpoint. The panel renders in a Shadow DOM, so your CSS does not affect it.
 

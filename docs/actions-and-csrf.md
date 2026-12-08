@@ -25,7 +25,8 @@ arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *h
 
 ## Security Defaults
 
-- **CSRF protection:** `app.Handler()` wraps all routes with Go 1.27's `http.NewCrossOriginProtection()`, rejecting cross-site `POST` requests with `403 Forbidden`.
+- **CSRF protection:** `app.Handler()` wraps all routes with Go 1.27's `http.NewCrossOriginProtection()`, rejecting cross-site `POST` requests with `403 Forbidden`. Allow trusted cross-origin callers with `arc.WithTrustedOrigins("https://trusted.example")` (invalid origin syntax panics at startup).
+- **Content Security Policy nonces:** Pass `arc.WithCSPNonce(func(r *http.Request) string { ... })` alongside middleware that sets `Content-Security-Policy` to attach an escaped `nonce="..."` attribute to every `<script>` tag `arc` renders (shell, JSON-LD, streamed deferred chunks, and dev error pages).
 - **Body size limits:** Every action enforces `http.MaxBytesReader` (default 1 MiB, configurable with `arc.WithMaxActionBytes(n)`) and cleans up multipart temp files on return.
 - **Explicit error separation:** Return `arc.ActionError("message")` for user-facing `422 Unprocessable Entity` validation errors. All other errors, and panics, return `500 Internal Server Error` with a generic `"action failed"` message. `arc` logs the real error with the action name and registration `file:line`; in [dev mode](dev-tools.md) the client also gets it for the error overlay.
 - **Safe redirects:** `arc.Redirect` rejects external and protocol-relative URLs with `400 Bad Request`.
