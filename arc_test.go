@@ -663,15 +663,36 @@ func TestHeadJSONLDTypedNilAndRawMessageSafety(t *testing.T) {
 	}))
 
 	// 1. Typed nil and raw "null" preserve parent WebSite JSON-LD on SSR and omit jsonLd on child NDJSON.
-	for _, p := range []string{"/typed-nil", "/raw-null"} {
+	for _, tc := range []struct {
+		path string
+		id   string
+	}{
+		{"/typed-nil", "typedNil"},
+		{"/raw-null", "rawNull"},
+	} {
 		rec := httptest.NewRecorder()
-		app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com"+p, nil))
+		app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com"+tc.path, nil))
 		html := rec.Body.String()
-		if !strings.Contains(html, `"@type":"WebSite"`) {
-			t.Errorf("%s: expected parent JSON-LD preserved:\n%s", p, html)
+		wantScript := `<script data-arc-head="1" type="application/ld+json">{"@type":"WebSite"}</script>`
+		if !strings.Contains(html, wantScript) {
+			t.Errorf("%s: expected parent JSON-LD script %s:\n%s", tc.path, wantScript, html)
 		}
 		if strings.Contains(html, `type="application/ld+json">null<`) {
-			t.Errorf("%s: emitted invalid null JSON-LD:\n%s", p, html)
+			t.Errorf("%s: emitted invalid null JSON-LD:\n%s", tc.path, html)
+		}
+
+		ndReq := httptest.NewRequest("GET", "http://example.com"+tc.path, nil)
+		ndReq.Header.Set("Accept", "application/x-ndjson")
+		ndRec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(ndRec, ndReq)
+		var frame struct {
+			Heads map[string]map[string]any `json:"heads"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(ndRec.Body.String())), &frame); err != nil {
+			t.Fatalf("%s: invalid NDJSON: %v\n%s", tc.path, err, ndRec.Body.String())
+		}
+		if _, has := frame.Heads[tc.id]["jsonLd"]; has {
+			t.Errorf("%s: expected child head %q to omit jsonLd, got %+v", tc.path, tc.id, frame.Heads[tc.id])
 		}
 	}
 
