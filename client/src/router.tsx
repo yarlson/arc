@@ -166,6 +166,7 @@ function DefaultErrorFallback({ error, reset }: RouteErrorProps) {
 
 interface RouterState {
   url: string;
+  hash: string;
   chain: string[];
   dataByID: Record<string, unknown>;
   params: Record<string, string>;
@@ -269,8 +270,73 @@ export interface PendingAction {
   payload: unknown;
 }
 
-interface NavigateOptions {
+export type SearchParamScalar = string | number | boolean;
+export type SearchParamValue =
+  | SearchParamScalar
+  | null
+  | undefined
+  | readonly SearchParamScalar[];
+export type SearchInput = Record<string, SearchParamValue> | URLSearchParams;
+
+export interface NavigateOptions {
   replace?: boolean;
+  scroll?: boolean;
+  viewTransition?: boolean;
+  shallow?: boolean;
+  state?: unknown;
+}
+
+export interface Blocker {
+  state: "unblocked" | "blocked";
+  nextUrl: string | null;
+  proceed: () => void;
+  reset: () => void;
+}
+
+export interface NavLinkRenderState {
+  isActive: boolean;
+  isPending: boolean;
+}
+
+export interface PollOptions {
+  /** Reload only the specified route IDs. */
+  only?: string[];
+  /** Disable polling when false. Default: true. */
+  enabled?: boolean;
+  /** Pause polling while the document is hidden. Default: true. */
+  pauseInBackground?: boolean;
+}
+
+export interface WhenVisibleProps {
+  /** Route ID (or list of route IDs) to reload when the element enters the viewport. */
+  only: string | string[];
+  fallback?: React.ReactNode;
+  rootMargin?: string;
+  once?: boolean;
+  children: React.ReactNode;
+}
+
+type InternalNavigateOptions = NavigateOptions & {
+  fromPopState?: boolean;
+  revalidate?: boolean;
+  only?: string[];
+  bypassBlocker?: boolean;
+};
+
+type ScrollAction =
+  | { kind: "none" }
+  | { kind: "top" }
+  | { kind: "hash"; hash: string }
+  | { kind: "restore"; key: string };
+
+interface BlockerEntry {
+  shouldBlock: (args: { currentUrl: string; nextUrl: string }) => boolean;
+  onBlock: (nextUrl: string, opts?: InternalNavigateOptions) => void;
+}
+
+interface SnapshotHandler {
+  get: () => unknown;
+  restore: (value: unknown) => void;
 }
 
 export type PrefetchMode = "none" | "intent" | "render";
@@ -302,7 +368,101 @@ const PREFETCH_TTL_MS = 30_000;
 const PREFETCH_INTENT_DELAY_MS = 60;
 const ROUTE_CACHE_MAX_ENTRIES = 32;
 const QUERY_CACHE_MAX_ENTRIES = 64;
+const HISTORY_META_MAX_ENTRIES = 64;
 const DEFAULT_GC_TIME_MS = 5 * 60_000;
+const DEFAULT_PENDING_MS = 150;
+const DEFAULT_PENDING_MIN_MS = 300;
+
+function parseRelativeURL(raw: string): { pathname: string; search: string; hash: string } {
+  const hashIdx = raw.indexOf("#");
+  const hash = hashIdx === -1 ? "" : raw.slice(hashIdx);
+  const beforeHash = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+  const qIdx = beforeHash.indexOf("?");
+  const search = qIdx === -1 ? "" : beforeHash.slice(qIdx);
+  const pathname = (qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx)) || "/";
+  return { pathname, search, hash };
+}
+
+function encodeSearchParams(input?: SearchInput): string {
+  if (input == null) return "";
+  if (input instanceof URLSearchParams) return input.toString();
+  const params = new URLSearchParams();
+  for (const [key, val] of Object.entries(input)) {
+    if (val === undefined || val === null) continue;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item !== undefined && item !== null) {
+          params.append(key, String(item));
+        }
+      }
+    } else {
+      params.append(key, String(val));
+    }
+  }
+  return params.toString();
+}
+
+/**
+ * Builds a relative URL from a Go `ServeMux` route pattern, path params,
+ * optional search parameters, and optional fragment hash.
+ */
+export function buildHref(
+  pattern: string,
+  params?: Record<string, string | number>,
+  search?: SearchInput,
+  hash?: string
+): string {
+  const trimmed = pattern.endsWith("{$}") ? pattern.slice(0, -3) : pattern;
+  const segments = trimmed.split("/");
+  const built = segments.map((seg) => {
+    if (seg.length >= 3 && seg.startsWith("{") && seg.endsWith("}")) {
+      const rawName = seg.slice(1, -1);
+      const isWildcard = rawName.endsWith("...");
+      const name = isWildcard ? rawName.slice(0, -3) : rawName;
+      if (!params || !Object.hasOwn(params, name) || params[name] === undefined) {
+        throw new Error(`buildHref: missing route param "${name}" for pattern "${pattern}"`);
+      }
+      const value = String(params[name]);
+      if (isWildcard) {
+        return value
+          .split("/")
+          .map((part) => encodeURIComponent(part))
+          .join("/");
+      }
+      return encodeURIComponent(value);
+    }
+    return seg;
+  });
+  let out = built.join("/") || "/";
+  const qs = encodeSearchParams(search);
+  if (qs) out += `?${qs}`;
+  if (hash) {
+    out += hash.startsWith("#") ? hash : `#${hash}`;
+  }
+  return out;
+}
+
+function isPathActive(currentPath: string, targetPath: string, end: boolean): boolean {
+  const norm = (p: string) => (p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p);
+  const cur = norm(currentPath);
+  const tgt = norm(targetPath);
+  if (end || tgt === "/") return cur === tgt;
+  return cur === tgt || cur.startsWith(`${tgt}/`);
+}
+
+function commitWithTransition(fn: () => void, useViewTransition?: boolean): void {
+  const doc =
+    typeof document !== "undefined"
+      ? (document as Document & { startViewTransition?: (cb: () => void) => unknown })
+      : null;
+  if (useViewTransition && doc && typeof doc.startViewTransition === "function") {
+    doc.startViewTransition(() => {
+      startTransition(fn);
+    });
+    return;
+  }
+  startTransition(fn);
+}
 
 function encodeQueryParams(input: unknown): string {
   if (input == null) return "";
@@ -358,10 +518,17 @@ interface RouterContextValue {
   routes: RouteMap;
   errorFallback?: React.ComponentType<RouteErrorProps>;
   state: RouterState;
+  delayedPending: boolean;
   depth: number;
-  navigate: (to: string, opts?: NavigateOptions) => Promise<void>;
+  navigate: (to: string, opts?: InternalNavigateOptions) => Promise<void>;
   prefetch: (to: string) => void;
   revalidate: (opts?: RevalidateOptions) => Promise<void>;
+  resolveHref: (
+    route: string,
+    opts?: { params?: Record<string, string | number>; search?: SearchInput; hash?: string }
+  ) => string;
+  registerBlocker: (entry: BlockerEntry) => () => void;
+  registerSnapshot: (key: string, handler: SnapshotHandler) => () => void;
   submitAction: <Out = unknown>(
     name: string,
     payload: unknown,
@@ -664,6 +831,7 @@ function buildInitialState(init: InitPayload, store: DeferStore): RouterState {
   }
   return {
     url: init.url,
+    hash: typeof window !== "undefined" ? window.location.hash : "",
     chain: init.chain,
     dataByID,
     params: init.params ?? {},
@@ -825,17 +993,26 @@ export function ArcProvider({
   errorFallback,
   initialPayload,
   fetchImpl,
+  patterns,
   staleTime = 0,
   gcTime = DEFAULT_GC_TIME_MS,
+  pendingMs = DEFAULT_PENDING_MS,
+  pendingMinMs = DEFAULT_PENDING_MIN_MS,
 }: {
   routes: RouteMap;
   errorFallback?: React.ComponentType<RouteErrorProps>;
   initialPayload?: InitPayload;
   fetchImpl?: typeof fetch;
+  /** Optional map of page route ID to Go ServeMux pattern (merged over initialPayload.patterns). */
+  patterns?: Record<string, string>;
   /** Milliseconds a cached route is treated as fresh before background revalidation. Default: 0 (disabled). */
   staleTime?: number;
   /** Milliseconds a route remains eligible for stale-while-revalidate hits. Default: 300000 (5 min). */
   gcTime?: number;
+  /** Delay before `useNavigation().delayedPending` becomes true. Default: 150 ms. */
+  pendingMs?: number;
+  /** Minimum visible duration once `delayedPending` turns true. Default: 300 ms. */
+  pendingMinMs?: number;
 }) {
   const fetchFn = useMemo(() => fetchImpl ?? globalThis.fetch.bind(globalThis), [fetchImpl]);
   const initStoreRef = useRef<DeferStore | null>(null);
@@ -923,13 +1100,224 @@ export function ArcProvider({
     [setError]
   );
 
-  const pendingHashRef = useRef("");
+  const patternsRef = useRef<Record<string, string>>({});
+  patternsRef.current = {
+    ...(initialPayload?.patterns ?? (typeof window !== "undefined" ? window.__ARC_INIT__?.patterns : undefined) ?? {}),
+    ...(patterns ?? {}),
+  };
+
+  const resolveHref = useCallback(
+    (
+      route: string,
+      opts?: { params?: Record<string, string | number>; search?: SearchInput; hash?: string }
+    ): string => {
+      const pattern = patternsRef.current[route];
+      if (!pattern) {
+        throw new Error(`useHref: unknown route "${route}"`);
+      }
+      return buildHref(pattern, opts?.params, opts?.search, opts?.hash);
+    },
+    []
+  );
+
+  const blockersRef = useRef(new Set<BlockerEntry>());
+  const registerBlocker = useCallback((entry: BlockerEntry) => {
+    blockersRef.current.add(entry);
+    return () => {
+      blockersRef.current.delete(entry);
+    };
+  }, []);
+
+  const snapshotHandlersRef = useRef(new Map<string, SnapshotHandler>());
+  const registerSnapshot = useCallback((key: string, handler: SnapshotHandler) => {
+    snapshotHandlersRef.current.set(key, handler);
+    return () => {
+      if (snapshotHandlersRef.current.get(key) === handler) {
+        snapshotHandlersRef.current.delete(key);
+      }
+    };
+  }, []);
+
+  const currentHistoryKeyRef = useRef<string>(
+    (typeof window !== "undefined" &&
+      (window.history?.state as { __arcKey?: string } | null)?.__arcKey) ||
+      "initial"
+  );
+  const historyKeySeqRef = useRef(0);
+  const shallowBaseRef = useRef<string>(state.url);
+  const scrollPositionsRef = useRef(new Map<string, { x: number; y: number }>());
+  const snapshotsRef = useRef(new Map<string, Record<string, unknown>>());
+  const pendingScrollActionRef = useRef<ScrollAction>({ kind: "none" });
+
+  const saveCurrentEntryState = useCallback(() => {
+    const key = currentHistoryKeyRef.current;
+    if (typeof window !== "undefined") {
+      const map = scrollPositionsRef.current;
+      map.delete(key);
+      if (map.size >= HISTORY_META_MAX_ENTRIES) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(key, { x: window.scrollX ?? 0, y: window.scrollY ?? 0 });
+    }
+    if (snapshotHandlersRef.current.size > 0) {
+      const bag: Record<string, unknown> = {};
+      for (const [snapKey, handler] of snapshotHandlersRef.current) {
+        bag[snapKey] = handler.get();
+      }
+      const snaps = snapshotsRef.current;
+      snaps.delete(key);
+      if (snaps.size >= HISTORY_META_MAX_ENTRIES) {
+        const oldest = snaps.keys().next().value;
+        if (oldest !== undefined) snaps.delete(oldest);
+      }
+      snaps.set(key, bag);
+    }
+  }, []);
+
+  const restoreSnapshotsForKey = useCallback((key: string) => {
+    const bag = snapshotsRef.current.get(key);
+    if (!bag) return;
+    for (const [snapKey, handler] of snapshotHandlersRef.current) {
+      if (Object.hasOwn(bag, snapKey)) {
+        handler.restore(bag[snapKey]);
+      }
+    }
+  }, []);
+
+  const commitHistory = useCallback(
+    (
+      history: HistoryUpdate,
+      url: string,
+      hash: string,
+      opts?: { scroll?: boolean; state?: unknown; shallow?: boolean }
+    ) => {
+      if (history === "none" || typeof window === "undefined" || !window.history) {
+        return;
+      }
+      if (history === "push") {
+        saveCurrentEntryState();
+        const nextKey = `arc:${++historyKeySeqRef.current}`;
+        currentHistoryKeyRef.current = nextKey;
+        const userObj =
+          opts?.state && typeof opts.state === "object" && !Array.isArray(opts.state)
+            ? (opts.state as Record<string, unknown>)
+            : null;
+        const nextState: Record<string, unknown> = {
+          ...(userObj ?? {}),
+          __arcKey: nextKey,
+        };
+        if (opts?.shallow) {
+          nextState.__arcShallowBase = shallowBaseRef.current;
+        }
+        window.history.pushState(nextState, "", url + hash);
+        if (hash) {
+          pendingScrollActionRef.current = { kind: "hash", hash };
+        } else if (opts?.scroll === false) {
+          pendingScrollActionRef.current = { kind: "none" };
+        } else {
+          pendingScrollActionRef.current = { kind: "top" };
+        }
+        return;
+      }
+      // replace
+      const existing = window.history.state as Record<string, unknown> | null;
+      const userObj =
+        opts?.state && typeof opts.state === "object" && !Array.isArray(opts.state)
+          ? (opts.state as Record<string, unknown>)
+          : null;
+      let nextState: unknown = null;
+      if (userObj || opts?.shallow || (existing && typeof existing === "object" && "__arcKey" in existing)) {
+        const merged: Record<string, unknown> = {
+          ...(userObj ?? {}),
+          __arcKey: currentHistoryKeyRef.current,
+        };
+        if (opts?.shallow) {
+          merged.__arcShallowBase = shallowBaseRef.current;
+        }
+        nextState = merged;
+      }
+      window.history.replaceState(nextState, "", url + hash);
+      if (hash) {
+        pendingScrollActionRef.current = { kind: "hash", hash };
+      }
+    },
+    [saveCurrentEntryState]
+  );
+
+  // Anti-flicker pending UI state (`pendingMs` show delay, `pendingMinMs` hold duration).
+  const [delayedPending, setDelayedPending] = useState(false);
+  const delayedPendingRef = useRef(false);
+  const pendingShownAtRef = useRef<number | null>(null);
+  const pendingShowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
-    const hash = pendingHashRef.current;
-    if (!hash) return;
-    pendingHashRef.current = "";
-    document.getElementById(fragmentID(hash))?.scrollIntoView();
-  }, [state.revision]);
+    const clearPendingTimers = () => {
+      if (pendingShowTimerRef.current !== null) {
+        clearTimeout(pendingShowTimerRef.current);
+        pendingShowTimerRef.current = null;
+      }
+      if (pendingHideTimerRef.current !== null) {
+        clearTimeout(pendingHideTimerRef.current);
+        pendingHideTimerRef.current = null;
+      }
+    };
+    clearPendingTimers();
+
+    if (state.navigating) {
+      if (delayedPendingRef.current) return;
+      if (pendingMs <= 0) {
+        delayedPendingRef.current = true;
+        pendingShownAtRef.current = Date.now();
+        setDelayedPending(true);
+      } else {
+        pendingShowTimerRef.current = setTimeout(() => {
+          pendingShowTimerRef.current = null;
+          delayedPendingRef.current = true;
+          pendingShownAtRef.current = Date.now();
+          setDelayedPending(true);
+        }, pendingMs);
+      }
+    } else if (delayedPendingRef.current) {
+      const elapsed = pendingShownAtRef.current ? Date.now() - pendingShownAtRef.current : pendingMinMs;
+      const remain = Math.max(0, pendingMinMs - elapsed);
+      if (remain === 0) {
+        delayedPendingRef.current = false;
+        pendingShownAtRef.current = null;
+        setDelayedPending(false);
+      } else {
+        pendingHideTimerRef.current = setTimeout(() => {
+          pendingHideTimerRef.current = null;
+          delayedPendingRef.current = false;
+          pendingShownAtRef.current = null;
+          setDelayedPending(false);
+        }, remain);
+      }
+    }
+    return clearPendingTimers;
+  }, [state.navigating, pendingMs, pendingMinMs]);
+
+  useEffect(() => {
+    const action = pendingScrollActionRef.current;
+    if (action.kind === "none") return;
+    pendingScrollActionRef.current = { kind: "none" };
+    if (action.kind === "hash") {
+      document.getElementById(fragmentID(action.hash))?.scrollIntoView();
+      return;
+    }
+    if (action.kind === "top") {
+      window.scrollTo?.(0, 0);
+      return;
+    }
+    if (action.kind === "restore") {
+      const pos = scrollPositionsRef.current.get(action.key);
+      if (pos) {
+        window.scrollTo?.(pos.x, pos.y);
+      }
+      restoreSnapshotsForKey(action.key);
+    }
+  }, [state.revision, restoreSnapshotsForKey]);
 
   const trace = useCallback(
     (kind: DevTraceKind, target: string, payload?: unknown) =>
@@ -1002,6 +1390,7 @@ export function ArcProvider({
     clearPrefetchCache();
     routeCacheRef.current.clear();
     queryCacheRef.current.clear();
+    snapshotsRef.current.clear();
   }, [clearPrefetchCache]);
 
   const checkClearCache = useCallback(
@@ -1032,22 +1421,22 @@ export function ArcProvider({
   useEffect(() => clearPrefetchCache, [clearPrefetchCache]);
 
   const applyCachedRoute = useCallback(
-    (entry: RouteCacheEntry, history: HistoryUpdate, hash = "") => {
+    (
+      entry: RouteCacheEntry,
+      history: HistoryUpdate,
+      hash = "",
+      opts?: { scroll?: boolean; state?: unknown; viewTransition?: boolean }
+    ) => {
       const prevHead = appliedHeadRef.current ?? resolveHead(stateRef.current.chain, stateRef.current.headByID);
       const nextHead = resolveHead(entry.chain, entry.headByID);
       applyHead(nextHead, prevHead);
       appliedHeadRef.current = nextHead;
-      if (history !== "none" && typeof window !== "undefined" && window.history) {
-        if (history === "replace") {
-          window.history.replaceState(null, "", entry.url + hash);
-        } else {
-          window.history.pushState(null, "", entry.url + hash);
-        }
-        pendingHashRef.current = hash;
-      }
-      startTransition(() => {
+      shallowBaseRef.current = entry.url;
+      commitHistory(history, entry.url, hash, opts);
+      commitWithTransition(() => {
         setState((prev) => ({
           url: entry.url,
+          hash,
           chain: entry.chain,
           dataByID: { ...entry.dataByID },
           params: { ...entry.params },
@@ -1061,9 +1450,9 @@ export function ArcProvider({
           headByID: { ...entry.headByID },
           revision: prev.revision + 1,
         }));
-      });
+      }, opts?.viewTransition);
     },
-    []
+    [commitHistory]
   );
 
   const snapshotFromInit = useCallback((frame: InitPayload, store: DeferStore): RouteCacheEntry => {
@@ -1096,14 +1485,15 @@ export function ArcProvider({
     };
   }, []);
 
-      const applyInitFrame = useCallback(
-        (
-          frame: InitPayload,
-          store: DeferStore,
-          history: HistoryUpdate,
-          hash = "",
-          routeError: ArcError | null = null
-        ) => {
+  const applyInitFrame = useCallback(
+    (
+      frame: InitPayload,
+      store: DeferStore,
+      history: HistoryUpdate,
+      hash = "",
+      routeError: ArcError | null = null,
+      opts?: { scroll?: boolean; state?: unknown; viewTransition?: boolean }
+    ) => {
       const reloaded = new Set((frame.matches ?? []).map((m) => m.id));
       const activeRouteError = routeError?.route ? routeError : null;
       const errIdx = activeRouteError?.route ? frame.chain.indexOf(activeRouteError.route) : -1;
@@ -1133,15 +1523,9 @@ export function ArcProvider({
         document.title = frame.title;
         appliedHeadRef.current = { ...prevHead, title: frame.title };
       }
-      if (history !== "none" && typeof window !== "undefined" && window.history) {
-        if (history === "replace") {
-          window.history.replaceState(null, "", frame.url + hash);
-        } else {
-          window.history.pushState(null, "", frame.url + hash);
-        }
-        pendingHashRef.current = hash;
-      }
-      startTransition(() => {
+      shallowBaseRef.current = frame.url;
+      commitHistory(history, frame.url, hash, opts);
+      commitWithTransition(() => {
         setState((prev) => {
           const active = new Set(frame.chain);
           const nextData: Record<string, unknown> = {};
@@ -1164,6 +1548,7 @@ export function ArcProvider({
           }
           return {
             url: frame.url,
+            hash: history === "none" && !hash ? prev.hash : hash,
             chain: frame.chain,
             dataByID: nextData,
             params: frame.params ?? {},
@@ -1178,9 +1563,9 @@ export function ArcProvider({
             revision: prev.revision + 1,
           };
         });
-      });
+      }, opts?.viewTransition);
     },
-    []
+    [commitHistory]
   );
 
   const prefetch = useCallback(
@@ -1320,12 +1705,48 @@ export function ArcProvider({
   );
 
   const navigate = useCallback(
-    async (
-      to: string,
-      opts?: NavigateOptions & { fromPopState?: boolean; revalidate?: boolean; only?: string[] }
-    ): Promise<void> => {
-      navAbortRef.current?.abort();
+    async (to: string, opts?: InternalNavigateOptions): Promise<void> => {
       const isReval = Boolean(opts?.revalidate);
+      if (!isReval && !opts?.fromPopState && !opts?.bypassBlocker) {
+        for (const blocker of blockersRef.current) {
+          if (blocker.shouldBlock({ currentUrl: stateRef.current.url, nextUrl: to })) {
+            blocker.onBlock(to, opts);
+            return;
+          }
+        }
+      }
+
+      const hashIndex = to.indexOf("#");
+      const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
+      const hash = hashIndex === -1 ? "" : to.slice(hashIndex);
+      const history: HistoryUpdate =
+        opts?.fromPopState || isReval ? "none" : opts?.replace ? "replace" : "push";
+      const commitOpts = {
+        scroll: opts?.scroll,
+        state: opts?.state,
+        viewTransition: opts?.viewTransition,
+      };
+
+      // Shallow navigation updates URL and history without executing Go loaders.
+      if (opts?.shallow && !isReval) {
+        navAbortRef.current?.abort();
+        navSeqRef.current++;
+        appliedUpdateSeqRef.current = 0;
+        commitHistory(history, path, hash, { ...commitOpts, shallow: true });
+        commitWithTransition(() => {
+          setState((prev) => ({
+            ...prev,
+            url: path,
+            hash,
+            navigating: false,
+            pendingUrl: null,
+            revision: prev.revision + 1,
+          }));
+        }, opts.viewTransition);
+        return;
+      }
+
+      navAbortRef.current?.abort();
       let myNavSeq = navSeqRef.current;
       let myUpdateSeq = 0;
       if (isReval) {
@@ -1353,12 +1774,6 @@ export function ArcProvider({
         }
       };
 
-      const hashIndex = to.indexOf("#");
-      const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
-      const hash = hashIndex === -1 ? "" : to.slice(hashIndex);
-      const history: HistoryUpdate =
-        opts?.fromPopState || isReval ? "none" : opts?.replace ? "replace" : "push";
-
       // Check client SWR route cache (opt-in via staleTime > 0).
       let backgroundSWR = false;
       let swrNavSeq = 0;
@@ -1372,13 +1787,13 @@ export function ArcProvider({
             routeCacheRef.current.delete(path);
             routeCacheRef.current.set(path, cachedRoute);
             markCommitted();
-            applyCachedRoute(cachedRoute, history, hash);
+            applyCachedRoute(cachedRoute, history, hash, commitOpts);
             return;
           } else {
             // Stale-while-revalidate: render cached route immediately, then refresh in background.
             markCommitted();
             swrNavSeq = navSeqRef.current;
-            applyCachedRoute(cachedRoute, history, hash);
+            applyCachedRoute(cachedRoute, history, hash, commitOpts);
             backgroundSWR = true;
           }
         }
@@ -1423,7 +1838,7 @@ export function ArcProvider({
             if (cached.error) {
               if (cached.errorPayload) {
                 markCommitted();
-                applyInitFrame(cached.errorPayload, cached.store, history, hash, cached.error);
+                applyInitFrame(cached.errorPayload, cached.store, history, hash, cached.error, commitOpts);
               } else {
                 setError(cached.error);
               }
@@ -1441,7 +1856,7 @@ export function ArcProvider({
             if (cached.init) {
               markCommitted();
               const snap = snapshotFromInit(cached.init, cached.store);
-              applyInitFrame(cached.init, cached.store, history, hash);
+              applyInitFrame(cached.init, cached.store, history, hash, null, commitOpts);
               let hadDeferErr = false;
               cached.callbacks = {
                 onInit: () => {},
@@ -1466,7 +1881,7 @@ export function ArcProvider({
                 if (!controller.signal.aborted) {
                   markCommitted();
                   pendingSnap = snapshotFromInit(init, s);
-                  applyInitFrame(init, s, history, hash);
+                  applyInitFrame(init, s, history, hash, null, commitOpts);
                 }
               },
               onRedirect: (loc) => {
@@ -1476,7 +1891,7 @@ export function ArcProvider({
                 if (controller.signal.aborted) return;
                 if (payload) {
                   markCommitted();
-                  applyInitFrame(payload, s, history, hash, error);
+                  applyInitFrame(payload, s, history, hash, error, commitOpts);
                 } else {
                   setError(error);
                 }
@@ -1546,7 +1961,7 @@ export function ArcProvider({
             if (!canApplyCurrent()) return;
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
               if (!backgroundSWR) markCommitted();
-              applyInitFrame(frame as unknown as InitPayload, navStore, effectiveHistory, hash, error);
+              applyInitFrame(frame as unknown as InitPayload, navStore, effectiveHistory, hash, error, backgroundSWR ? undefined : commitOpts);
             } else {
               if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
               setError(error);
@@ -1559,7 +1974,7 @@ export function ArcProvider({
             if (!canApplyCurrent()) return;
             if (!backgroundSWR) markCommitted();
             pendingSnap = snapshotFromInit(init, navStore);
-            applyInitFrame(init, navStore, effectiveHistory, hash);
+            applyInitFrame(init, navStore, effectiveHistory, hash, null, backgroundSWR ? undefined : commitOpts);
             return;
           }
           if (frame.kind === "defer") {
@@ -1586,7 +2001,7 @@ export function ArcProvider({
         }
       }
     },
-    [applyCachedRoute, applyInitFrame, checkClearCache, fetchFn, gcTime, pushDefer, saveRouteCacheEntry, setError, snapshotFromInit, staleTime, trace]
+    [applyCachedRoute, applyInitFrame, checkClearCache, commitHistory, fetchFn, gcTime, pushDefer, saveRouteCacheEntry, setError, snapshotFromInit, staleTime, trace]
   );
 
   const revalidate = useCallback(
@@ -1722,23 +2137,48 @@ export function ArcProvider({
 
   useEffect(() => {
     const onPopState = () => {
+      saveCurrentEntryState();
+      const histState = window.history.state as { __arcKey?: string; __arcShallowBase?: string } | null;
+      const restoredKey = histState?.__arcKey ?? "initial";
+      currentHistoryKeyRef.current = restoredKey;
+      pendingScrollActionRef.current = { kind: "restore", key: restoredKey };
+
       const url = window.location.pathname + window.location.search;
+      const hash = window.location.hash;
       // Back to the page on screen, or to another fragment of it: no request is
       // needed, but a navigation still pending must not replace the page later.
       if (url === stateRef.current.url) {
         navAbortRef.current?.abort();
-        setState((prev) =>
-          prev.navigating || prev.pendingUrl !== null
-            ? { ...prev, navigating: false, pendingUrl: null }
-            : prev
-        );
+        setState((prev) => ({
+          ...prev,
+          hash,
+          navigating: false,
+          pendingUrl: null,
+          revision: prev.revision + 1,
+        }));
         return;
       }
-      void navigate(url, { fromPopState: true });
+      // Shallow popstate within the same Go-loaded route updates URL locally without refetch.
+      if (
+        histState?.__arcShallowBase === shallowBaseRef.current ||
+        (stateRef.current.url !== shallowBaseRef.current && url === shallowBaseRef.current)
+      ) {
+        navAbortRef.current?.abort();
+        setState((prev) => ({
+          ...prev,
+          url,
+          hash,
+          navigating: false,
+          pendingUrl: null,
+          revision: prev.revision + 1,
+        }));
+        return;
+      }
+      void navigate(url + hash, { fromPopState: true });
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [navigate]);
+  }, [navigate, saveCurrentEntryState]);
 
   const submitAction = useCallback(
     async <Out = unknown,>(
@@ -1912,10 +2352,14 @@ export function ArcProvider({
     routes,
     errorFallback,
     state,
+    delayedPending,
     depth: 0,
     navigate,
     prefetch,
     revalidate,
+    resolveHref,
+    registerBlocker,
+    registerSnapshot,
     submitAction,
     runQuery,
     getCachedQuery,
@@ -2045,14 +2489,258 @@ export function useParams<T extends Record<string, string> = Record<string, stri
 export function useNavigation() {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useNavigation must be called inside ArcProvider");
+  const parsed = parseRelativeURL(ctx.state.url);
   return {
     url: ctx.state.url,
+    pathname: parsed.pathname,
+    search: parsed.search,
+    hash: ctx.state.hash || parsed.hash,
+    chain: ctx.state.chain,
     navigating: ctx.state.navigating,
+    delayedPending: ctx.delayedPending,
     pendingUrl: ctx.state.pendingUrl,
     error: ctx.state.error,
     navigate: ctx.navigate,
     revalidate: ctx.revalidate,
   };
+}
+
+/** Returns a typed builder that resolves a registered Go route ID + params + search into an href. */
+export function useHref() {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useHref must be called inside ArcProvider");
+  return ctx.resolveHref;
+}
+
+/**
+ * Reads and updates the current URL's query parameters.
+ * Pass `{ shallow: true }` to update the URL without re-running Go loaders.
+ */
+export function useSearchParams(): [
+  URLSearchParams,
+  (
+    next: SearchInput | ((prev: URLSearchParams) => SearchInput),
+    opts?: { replace?: boolean; shallow?: boolean; scroll?: boolean }
+  ) => void,
+] {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useSearchParams must be called inside ArcProvider");
+  const parsed = parseRelativeURL(ctx.state.url);
+  const searchParams = useMemo(() => new URLSearchParams(parsed.search), [parsed.search]);
+
+  const setSearchParams = useCallback(
+    (
+      next: SearchInput | ((prev: URLSearchParams) => SearchInput),
+      opts?: { replace?: boolean; shallow?: boolean; scroll?: boolean }
+    ) => {
+      const current = parseRelativeURL(ctx.state.url);
+      const prevParams = new URLSearchParams(current.search);
+      const nextInput = typeof next === "function" ? next(prevParams) : next;
+      const qs = encodeSearchParams(nextInput);
+      const hash = ctx.state.hash || current.hash;
+      const target = current.pathname + (qs ? `?${qs}` : "") + hash;
+      void ctx.navigate(target, {
+        replace: opts?.replace,
+        shallow: opts?.shallow,
+        scroll: opts?.scroll,
+      });
+    },
+    [ctx]
+  );
+
+  return [searchParams, setSearchParams];
+}
+
+/**
+ * Captures ephemeral client state before leaving a history entry and restores it
+ * when the user returns via browser Back/Forward (`popstate`).
+ */
+export function useSnapshot<T>(key: string, value: T, restore: (value: T) => void): void {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useSnapshot must be called inside ArcProvider");
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const restoreRef = useRef(restore);
+  restoreRef.current = restore;
+
+  useEffect(() => {
+    return ctx.registerSnapshot(key, {
+      get: () => valueRef.current,
+      restore: (saved) => restoreRef.current(saved as T),
+    });
+  }, [ctx, key]);
+}
+
+/**
+ * Blocks in-app navigations (and optionally `beforeunload`) while `shouldBlock`
+ * is true, allowing the UI to prompt the user and either `proceed()` or `reset()`.
+ */
+export function useBlocker(
+  shouldBlock: boolean | ((args: { currentUrl: string; nextUrl: string }) => boolean),
+  opts?: { blockUnload?: boolean }
+): Blocker {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useBlocker must be called inside ArcProvider");
+  const [blocked, setBlocked] = useState<{ nextUrl: string; navOpts?: InternalNavigateOptions } | null>(null);
+  const blockedRef = useRef<{ nextUrl: string; navOpts?: InternalNavigateOptions } | null>(null);
+  const shouldBlockRef = useRef(shouldBlock);
+  shouldBlockRef.current = shouldBlock;
+
+  useEffect(() => {
+    return ctx.registerBlocker({
+      shouldBlock: (args) => {
+        const pred = shouldBlockRef.current;
+        return typeof pred === "function" ? pred(args) : Boolean(pred);
+      },
+      onBlock: (nextUrl, navOpts) => {
+        const entry = { nextUrl, navOpts };
+        blockedRef.current = entry;
+        setBlocked(entry);
+      },
+    });
+  }, [ctx]);
+
+  const blockUnload = opts?.blockUnload ?? true;
+  const staticBlock = shouldBlock === true;
+  useEffect(() => {
+    if (!staticBlock || !blockUnload || typeof window === "undefined") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [staticBlock, blockUnload]);
+
+  const proceed = useCallback(() => {
+    const current = blockedRef.current;
+    blockedRef.current = null;
+    setBlocked(null);
+    if (current) {
+      void ctx.navigate(current.nextUrl, { ...current.navOpts, bypassBlocker: true });
+    }
+  }, [ctx]);
+
+  const reset = useCallback(() => {
+    blockedRef.current = null;
+    setBlocked(null);
+  }, []);
+
+  return {
+    state: blocked ? "blocked" : "unblocked",
+    nextUrl: blocked?.nextUrl ?? null,
+    proceed,
+    reset,
+  };
+}
+
+/**
+ * Periodically revalidates the current route (or a scoped subset via `only`)
+ * without overlapping requests, pausing automatically when the tab is hidden.
+ */
+export function usePoll(intervalMs: number, opts?: PollOptions): void {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("usePoll must be called inside ArcProvider");
+  const enabled = opts?.enabled ?? true;
+  const pauseInBackground = opts?.pauseInBackground ?? true;
+  const onlyKey = (opts?.only ?? []).join(",");
+
+  useEffect(() => {
+    if (!enabled || intervalMs <= 0) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+    const only = onlyKey ? onlyKey.split(",") : undefined;
+
+    const clear = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const isHidden = () =>
+      pauseInBackground && typeof document !== "undefined" && document.visibilityState === "hidden";
+
+    const schedule = () => {
+      clear();
+      if (!active || isHidden()) return;
+      timer = setTimeout(() => {
+        void tick();
+      }, intervalMs);
+    };
+
+    const tick = async () => {
+      if (!active || inFlight || isHidden()) return;
+      inFlight = true;
+      try {
+        await ctx.revalidate(only ? { only } : undefined);
+      } finally {
+        inFlight = false;
+        if (active) schedule();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (!active) return;
+      if (isHidden()) {
+        clear();
+      } else {
+        void tick();
+      }
+    };
+
+    schedule();
+    if (pauseInBackground && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      active = false;
+      clear();
+      if (pauseInBackground && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
+  }, [ctx, enabled, intervalMs, onlyKey, pauseInBackground]);
+}
+
+/**
+ * Defers loading one or more route IDs until the wrapper scrolls into view,
+ * triggering a scoped `revalidate({ only })` and swapping `fallback` for `children`.
+ */
+export function WhenVisible({ only, fallback = null, rootMargin, once = true, children }: WhenVisibleProps) {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("WhenVisible must be rendered inside ArcProvider");
+  const [loaded, setLoaded] = useState(false);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const onlyKey = Array.isArray(only) ? only.join(",") : only;
+
+  useEffect(() => {
+    if (loaded && once) return;
+    const onlyList = onlyKey ? onlyKey.split(",") : [];
+    const load = () => {
+      void ctx.revalidate({ only: onlyList }).then(() => {
+        setLoaded(true);
+      });
+    };
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      load();
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          if (once) observer.disconnect();
+          load();
+        }
+      },
+      rootMargin ? { rootMargin } : undefined
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ctx, loaded, once, onlyKey, rootMargin]);
+
+  return <div ref={hostRef}>{loaded ? children : fallback}</div>;
 }
 
 /** Returns a function that prefetches a same-origin route payload into the bounded prefetch cache. */
@@ -2309,11 +2997,55 @@ export type ActionMap = Record<string, { input: unknown; output: unknown }>;
 /** A path that matches `P`, optionally followed by a query string or fragment. */
 export type ArcHref<P extends string> = P | `${P}?${string}` | `${P}#${string}`;
 
-export type LinkProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & {
-  to: string;
+type LinkBaseProps = Omit<React.AnchorHTMLAttributes<HTMLAnchorElement>, "href"> & {
   replace?: boolean;
   prefetch?: PrefetchMode;
+  scroll?: boolean;
+  viewTransition?: boolean;
+  shallow?: boolean;
+  state?: unknown;
 };
+
+export type LinkProps =
+  | (LinkBaseProps & {
+      to: string;
+      route?: undefined;
+      params?: undefined;
+      search?: undefined;
+      hash?: undefined;
+    })
+  | (LinkBaseProps & {
+      to?: undefined;
+      route: string;
+      params?: Record<string, string | number>;
+      search?: SearchInput;
+      hash?: string;
+    });
+
+type NavLinkExtraProps = {
+  end?: boolean;
+  className?: string | ((state: NavLinkRenderState) => string);
+  style?: React.CSSProperties | ((state: NavLinkRenderState) => React.CSSProperties);
+  children?: React.ReactNode | ((state: NavLinkRenderState) => React.ReactNode);
+};
+
+export type NavLinkProps =
+  | (Omit<LinkBaseProps, "className" | "style" | "children"> &
+      NavLinkExtraProps & {
+        to: string;
+        route?: undefined;
+        params?: undefined;
+        search?: undefined;
+        hash?: undefined;
+      })
+  | (Omit<LinkBaseProps, "className" | "style" | "children"> &
+      NavLinkExtraProps & {
+        to?: undefined;
+        route: string;
+        params?: Record<string, string | number>;
+        search?: SearchInput;
+        hash?: string;
+      });
 
 export type FormProps<Out = unknown> = Omit<
   React.FormHTMLAttributes<HTMLFormElement>,
@@ -2325,6 +3057,13 @@ export type FormProps<Out = unknown> = Omit<
   /** Pass `false` to skip revalidation, or a list of route IDs to revalidate selectively. */
   revalidate?: boolean | string[];
 };
+
+type TypedRouteTarget<
+  TParams extends { [K in keyof TParams]: Record<string, string> },
+  K extends keyof TParams & string,
+> = keyof TParams[K] extends never
+  ? { route: K; params?: Record<string, never>; search?: SearchInput; hash?: string }
+  : { route: K; params: { [P in keyof TParams[K]]: string | number }; search?: SearchInput; hash?: string };
 
 /**
  * Creates strongly typed route, action, and query hooks bound to your generated
@@ -2360,20 +3099,68 @@ export function createTypedHooks<
     useParams<K extends keyof TParams & string>(routeID: K): TParams[K] {
       return useParams(routeID) as TParams[K];
     },
+    useHref(): <K extends keyof TParams & string>(
+      route: K,
+      opts?: keyof TParams[K] extends never
+        ? { params?: Record<string, never>; search?: SearchInput; hash?: string }
+        : { params: { [P in keyof TParams[K]]: string | number }; search?: SearchInput; hash?: string }
+    ) => string {
+      return useHref() as <K extends keyof TParams & string>(
+        route: K,
+        opts?: keyof TParams[K] extends never
+          ? { params?: Record<string, never>; search?: SearchInput; hash?: string }
+          : { params: { [P in keyof TParams[K]]: string | number }; search?: SearchInput; hash?: string }
+      ) => string;
+    },
     usePrefetch(): (to: ArcHref<TPath>) => void {
       return usePrefetch() as (to: ArcHref<TPath>) => void;
     },
-    Link: Link as (props: Omit<LinkProps, "to"> & { to: ArcHref<TPath> }) => React.ReactElement,
+    Link: Link as <K extends keyof TParams & string = never>(
+      props:
+        | (LinkBaseProps & { to: ArcHref<TPath>; route?: undefined; params?: undefined; search?: undefined; hash?: undefined })
+        | (LinkBaseProps & { to?: undefined } & TypedRouteTarget<TParams, K>)
+    ) => React.ReactElement,
+    NavLink: NavLink as <K extends keyof TParams & string = never>(
+      props:
+        | (Omit<LinkBaseProps, "className" | "style" | "children"> &
+            NavLinkExtraProps & { to: ArcHref<TPath>; route?: undefined; params?: undefined; search?: undefined; hash?: undefined })
+        | (Omit<LinkBaseProps, "className" | "style" | "children"> &
+            NavLinkExtraProps & { to?: undefined } & TypedRouteTarget<TParams, K>)
+    ) => React.ReactElement,
     Form: Form as <K extends keyof TActions & string>(
       props: Omit<FormProps<TActions[K]["output"]>, "action"> & { action: K }
     ) => React.ReactElement,
   };
 }
 
+function resolveLinkTarget(
+  ctx: RouterContextValue | null,
+  to?: string,
+  route?: string,
+  params?: Record<string, string | number>,
+  search?: SearchInput,
+  hash?: string
+): string {
+  if (to !== undefined) return to;
+  if (route !== undefined) {
+    if (!ctx) throw new Error("<Link route=...> must be rendered inside ArcProvider");
+    return ctx.resolveHref(route, { params, search, hash });
+  }
+  return "/";
+}
+
 export function Link({
   to,
+  route,
+  params,
+  search,
+  hash,
   replace,
   prefetch = "none",
+  scroll,
+  viewTransition,
+  shallow,
+  state,
   onClick,
   onMouseEnter,
   onMouseLeave,
@@ -2383,6 +3170,7 @@ export function Link({
   ...rest
 }: LinkProps) {
   const ctx = useContext(RouterContext);
+  const href = resolveLinkTarget(ctx, to, route, params, search, hash);
   const prefetchFn = ctx?.prefetch;
   const anchorRef = useRef<HTMLAnchorElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2399,9 +3187,9 @@ export function Link({
     cancelIntent();
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
-      prefetchFn(to);
+      prefetchFn(href);
     }, PREFETCH_INTENT_DELAY_MS);
-  }, [cancelIntent, prefetchFn, prefetch, to]);
+  }, [cancelIntent, prefetchFn, prefetch, href]);
 
   useEffect(() => cancelIntent, [cancelIntent]);
 
@@ -2411,18 +3199,18 @@ export function Link({
     if (!el || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
-        prefetchFn(to);
+        prefetchFn(href);
         observer.disconnect();
       }
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [prefetchFn, prefetch, to]);
+  }, [prefetchFn, prefetch, href]);
 
   return (
     <a
       ref={anchorRef}
-      href={to}
+      href={href}
       {...rest}
       onMouseEnter={(e) => {
         onMouseEnter?.(e);
@@ -2454,16 +3242,61 @@ export function Link({
         ) {
           return;
         }
-        const hashIndex = to.indexOf("#");
-        const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
+        const hashIndex = href.indexOf("#");
+        const path = hashIndex === -1 ? href : href.slice(0, hashIndex);
         // A fragment on the current page: let the browser scroll to it.
         if (hashIndex !== -1 && (path === "" || path === ctx.state.url)) return;
         e.preventDefault();
-        void ctx.navigate(to, { replace });
+        void ctx.navigate(href, { replace, scroll, viewTransition, shallow, state });
       }}
     >
       {children}
     </a>
+  );
+}
+
+/**
+ * Navigation link that computes active and pending state on path segment
+ * boundaries and sets `aria-current="page"` when active.
+ */
+export function NavLink({
+  end = false,
+  className,
+  style,
+  children,
+  "aria-current": ariaCurrent,
+  to,
+  route,
+  params,
+  search,
+  hash,
+  ...rest
+}: NavLinkProps) {
+  const ctx = useContext(RouterContext);
+  const href = resolveLinkTarget(ctx, to, route, params, search, hash);
+  const targetPathname = parseRelativeURL(href).pathname;
+  const currentPathname = ctx ? parseRelativeURL(ctx.state.url).pathname : "";
+  const pendingPathname = ctx?.state.pendingUrl ? parseRelativeURL(ctx.state.pendingUrl).pathname : "";
+
+  const renderState: NavLinkRenderState = {
+    isActive: ctx ? isPathActive(currentPathname, targetPathname, end) : false,
+    isPending: Boolean(pendingPathname && isPathActive(pendingPathname, targetPathname, end)),
+  };
+
+  const resolvedClass = typeof className === "function" ? className(renderState) : className;
+  const resolvedStyle = typeof style === "function" ? style(renderState) : style;
+  const resolvedChildren = typeof children === "function" ? children(renderState) : children;
+
+  return (
+    <Link
+      {...rest}
+      to={href}
+      className={resolvedClass}
+      style={resolvedStyle}
+      aria-current={ariaCurrent ?? (renderState.isActive ? "page" : undefined)}
+    >
+      {resolvedChildren}
+    </Link>
   );
 }
 

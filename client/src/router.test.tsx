@@ -25,18 +25,26 @@ import {
   DeferStore,
   Form,
   Link,
+  NavLink,
   Outlet,
+  WhenVisible,
+  buildHref,
   defineRoutes,
   reviveData,
   useAction,
+  useBlocker,
   useFetcher,
   useFormState,
+  useHref,
   useLoaderData,
   useNavigation,
   useParams,
   usePendingActions,
+  usePoll,
   usePrefetch,
   useQuery,
+  useSearchParams,
+  useSnapshot,
 } from "./index";
 import { createTypedHooks } from "./index";
 import { useRouterInternals } from "./router";
@@ -3238,6 +3246,364 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
       await app.unmount();
     } finally {
       Date.now = origNow;
+    }
+  });
+});
+
+describe("slice 3 router ergonomics", () => {
+  test("buildHref, useHref, structured Link route/params/search, and useSearchParams work end-to-end", async () => {
+    expect(buildHref("/{$}")).toBe("/");
+    expect(buildHref("/projects/{id}/tasks", { id: "a/b" }, { status: "open", tag: ["go", "ts"], empty: null }, "top")).toBe(
+      "/projects/a%2Fb/tasks?status=open&tag=go&tag=ts#top"
+    );
+    expect(buildHref("/files/{path...}", { path: "docs/my file.md" })).toBe("/files/docs/my%20file.md");
+    expect(() => buildHref("/projects/{id}", {})).toThrow(/missing route param "id"/i);
+
+    const fetched: string[] = [];
+    function Page() {
+      const href = useHref();
+      const [sp, setSp] = useSearchParams();
+      const nav = useNavigation();
+      return (
+        <div>
+          <span data-testid="built">{href("tasks", { params: { id: "42" }, search: { tab: "done" } })}</span>
+          <span data-testid="nav-meta">{nav.pathname}|{nav.search}|{nav.chain.join(",")}</span>
+          <span data-testid="q">{sp.get("q") ?? "none"}</span>
+          <Link data-testid="go-tasks" route="tasks" params={{ id: "99" }} search={{ sort: "asc" }}>
+            Tasks
+          </Link>
+          <button
+            data-testid="shallow-search"
+            onClick={() => setSp({ q: "react" }, { shallow: true })}
+          >
+            Filter
+          </button>
+          <button
+            data-testid="full-search"
+            onClick={() => setSp((prev) => ({ q: (prev.get("q") ?? "") + "!" }))}
+          >
+            FullFilter
+          </button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      fetched.push(url);
+      return ndjson({ kind: "init", url, chain: ["page"], matches: [{ id: "page", data: {} }] });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{
+          url: "/projects/42/tasks?q=init",
+          chain: ["page"],
+          matches: [{ id: "page", data: {} }],
+          patterns: { home: "/{$}", tasks: "/projects/{id}/tasks" },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    expect(app.text("built")).toBe("/projects/42/tasks?tab=done");
+    expect(app.text("nav-meta")).toBe("/projects/42/tasks|?q=init|page");
+    expect(app.text("q")).toBe("init");
+    expect(app.rootEl.querySelector('[data-testid="go-tasks"]')?.getAttribute("href")).toBe(
+      "/projects/99/tasks?sort=asc"
+    );
+
+    // Shallow search update changes URL and useSearchParams WITHOUT fetching.
+    await app.click("shallow-search");
+    expect(fetched).toEqual([]);
+    expect(app.text("q")).toBe("react");
+    expect(app.text("nav-meta")).toBe("/projects/42/tasks|?q=react|page");
+
+    // Non-shallow search update fetches the updated URL.
+    await app.click("full-search");
+    await flush();
+    expect(fetched).toEqual(["/projects/42/tasks?q=react%21"]);
+    expect(app.text("q")).toBe("react!");
+
+    // Structured <Link route="tasks" ...> navigates to built href.
+    await app.click("go-tasks");
+    await flush();
+    expect(fetched).toEqual(["/projects/42/tasks?q=react%21", "/projects/99/tasks?sort=asc"]);
+
+    await app.unmount();
+  });
+
+  test("NavLink active/pending boundary matching, scroll restoration, and ViewTransition", async () => {
+    const scrolls: [number, number][] = [];
+    let viewTransitionCalls = 0;
+    const origScrollTo = window.scrollTo;
+    const origScrollY = Object.getOwnPropertyDescriptor(window, "scrollY");
+    let currentScrollY = 240;
+    window.scrollTo = ((x: number | ScrollToOptions, y?: number) => {
+      if (typeof x === "number") {
+        scrolls.push([x, y ?? 0]);
+        currentScrollY = y ?? 0;
+      }
+    }) as typeof window.scrollTo;
+    Object.defineProperty(window, "scrollY", { configurable: true, get: () => currentScrollY });
+    const origVT = document.startViewTransition;
+    document.startViewTransition = ((cb: () => void) => {
+      viewTransitionCalls++;
+      cb();
+      return {} as ViewTransition;
+    }) as typeof document.startViewTransition;
+
+    function Layout() {
+      return (
+        <div>
+          <NavLink
+            data-testid="nav-proj"
+            to="/projects"
+            className={({ isActive, isPending }) => `a:${isActive},p:${isPending}`}
+          >
+            Projects
+          </NavLink>
+          <NavLink
+            data-testid="nav-exact"
+            to="/projects"
+            end
+            className={({ isActive }) => `exact:${isActive}`}
+          >
+            Exact
+          </NavLink>
+          <Link data-testid="go-other" to="/projects-old" viewTransition>
+            Other
+          </Link>
+          <Link data-testid="go-noscroll" to="/projects/42" scroll={false}>
+            NoScroll
+          </Link>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      return ndjson({ kind: "init", url, chain: ["root", "leaf"], matches: [{ id: "leaf", data: {} }] });
+    }) as typeof fetch;
+
+    try {
+      window.history.replaceState(null, "", "/projects/42");
+      const app = await mount(
+        <ArcProvider
+          routes={defineRoutes({ root: Layout, leaf: () => null })}
+          initialPayload={{
+            url: "/projects/42",
+            chain: ["root", "leaf"],
+            matches: [
+              { id: "root", data: {} },
+              { id: "leaf", data: {} },
+            ],
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+
+      const navProj = app.rootEl.querySelector('[data-testid="nav-proj"]')!;
+      const navExact = app.rootEl.querySelector('[data-testid="nav-exact"]')!;
+      expect(navProj.className).toBe("a:true,p:false");
+      expect(navProj.getAttribute("aria-current")).toBe("page");
+      expect(navExact.className).toBe("exact:false");
+      expect(navExact.getAttribute("aria-current")).toBeNull();
+
+      // Push nav to /projects-old with viewTransition -> /projects prefix MUST NOT match /projects-old, scrolls to (0,0), invokes startViewTransition.
+      await app.click("go-other");
+      await flush();
+      expect(navProj.className).toBe("a:false,p:false");
+      expect(viewTransitionCalls).toBe(1);
+      expect(scrolls[scrolls.length - 1]).toEqual([0, 0]);
+
+      // Popstate back to initial entry restores saved scrollY (240)!
+      window.history.replaceState(null, "", "/projects/42");
+      await act(async () => {
+        window.dispatchEvent(new Event("popstate"));
+      });
+      await flush();
+      expect(scrolls[scrolls.length - 1]).toEqual([0, 240]);
+
+      // scroll={false} does NOT call scrollTo(0, 0).
+      const beforeNoScroll = scrolls.length;
+      await app.click("go-noscroll");
+      await flush();
+      expect(scrolls.length).toBe(beforeNoScroll);
+
+      await app.unmount();
+    } finally {
+      window.scrollTo = origScrollTo;
+      if (origScrollY) Object.defineProperty(window, "scrollY", origScrollY);
+      document.startViewTransition = origVT;
+    }
+  });
+
+  test("useBlocker pauses/resets/proceeds navigation, useSnapshot restores state on popstate, and delayedPending avoids flicker", async () => {
+    let releaseSlow!: () => void;
+    let slowGate = new Promise<void>((r) => (releaseSlow = r));
+
+    function Page() {
+      const [dirty, setDirty] = useState(true);
+      const [draft, setDraft] = useState("hello");
+      const nav = useNavigation();
+      const blocker = useBlocker(dirty, { blockUnload: false });
+      useSnapshot("draft", draft, setDraft);
+
+      return (
+        <div>
+          <span data-testid="url">{nav.url}</span>
+          <span data-testid="draft">{draft}</span>
+          <span data-testid="blocked">{blocker.state}:{blocker.nextUrl ?? "none"}</span>
+          <span data-testid="delayed">{String(nav.delayedPending)}</span>
+          <button data-testid="edit-draft" onClick={() => setDraft("edited")}>Edit</button>
+          <button data-testid="clean" onClick={() => setDirty(false)}>Clean</button>
+          <button data-testid="proceed" onClick={() => blocker.proceed()}>Proceed</button>
+          <button data-testid="reset" onClick={() => blocker.reset()}>Reset</button>
+          <Link data-testid="go-b" to="/b">Go B</Link>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/b") {
+        await slowGate;
+      }
+      return ndjson({ kind: "init", url, chain: ["page"], matches: [{ id: "page", data: {} }] });
+    }) as typeof fetch;
+
+    window.history.replaceState(null, "", "/a");
+    const app = await mount(
+      <ArcProvider
+        pendingMs={20}
+        pendingMinMs={20}
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/a", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Dirty form blocks navigation; reset() cancels cleanly.
+    await app.click("edit-draft");
+    await app.click("go-b");
+    expect(app.text("blocked")).toBe("blocked:/b");
+    expect(app.text("url")).toBe("/a");
+
+    await app.click("reset");
+    expect(app.text("blocked")).toBe("unblocked:none");
+
+    // 2. Click again -> proceed() starts slow nav -> delayedPending flips true after pendingMs.
+    await app.click("go-b");
+    expect(app.text("blocked")).toBe("blocked:/b");
+    await app.click("proceed");
+    expect(app.text("blocked")).toBe("unblocked:none");
+    expect(app.text("delayed")).toBe("false");
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 35));
+    });
+    expect(app.text("delayed")).toBe("true");
+
+    releaseSlow();
+    await flush();
+    expect(app.text("url")).toBe("/b");
+
+    // 3. Modify draft on /b, then popstate back to initial /a entry -> useSnapshot restores "edited"!
+    await app.click("clean");
+    await act(async () => {
+      // Simulate navigating back to initial history entry ("initial" key).
+      window.history.replaceState(null, "", "/a");
+      window.dispatchEvent(new Event("popstate"));
+    });
+    await flush();
+    expect(app.text("url")).toBe("/a");
+    expect(app.text("draft")).toBe("edited");
+
+    await app.unmount();
+  });
+
+  test("WhenVisible triggers scoped revalidate on intersection and usePoll polls non-overlapping while pausing when hidden", async () => {
+    const onlyHeaders: string[] = [];
+    let observerCb: ((entries: IntersectionObserverEntry[]) => void) | null = null;
+    const origIO = globalThis.IntersectionObserver;
+    class FakeIO {
+      constructor(cb: (entries: IntersectionObserverEntry[]) => void) {
+        observerCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    globalThis.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    let visState: DocumentVisibilityState = "visible";
+    const origVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visState });
+
+    function Page() {
+      usePoll(25, { only: ["live"], pauseInBackground: true });
+      return (
+        <WhenVisible only="comments" fallback={<span data-testid="wv">loading</span>}>
+          <span data-testid="wv">ready</span>
+        </WhenVisible>
+      );
+    }
+
+    const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      onlyHeaders.push(hdrs["X-Arc-Only"] ?? "");
+      return ndjson({ kind: "init", url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }] });
+    }) as typeof fetch;
+
+    try {
+      const app = await mount(
+        <ArcProvider
+          routes={defineRoutes({ page: Page })}
+          initialPayload={{ url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }] }}
+          fetchImpl={mockFetch}
+        />
+      );
+
+      expect(app.text("wv")).toBe("loading");
+      // Trigger viewport intersection -> fires X-Arc-Only: comments and renders children.
+      await act(async () => {
+        observerCb?.([{ isIntersecting: true } as IntersectionObserverEntry]);
+      });
+      await flush();
+      expect(onlyHeaders).toContain("comments");
+      expect(app.text("wv")).toBe("ready");
+
+      // Wait for at least one poll tick -> fires X-Arc-Only: live.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      const liveBeforeHide = onlyHeaders.filter((h) => h === "live").length;
+      expect(liveBeforeHide).toBeGreaterThanOrEqual(1);
+
+      // Hide tab -> polling pauses.
+      visState = "hidden";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await new Promise((r) => setTimeout(r, 50));
+      });
+      const liveWhileHidden = onlyHeaders.filter((h) => h === "live").length;
+      expect(liveWhileHidden).toBe(liveBeforeHide);
+
+      // Restore visibility -> resumes polling immediately.
+      visState = "visible";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await flush();
+      expect(onlyHeaders.filter((h) => h === "live").length).toBeGreaterThan(liveWhileHidden);
+
+      await app.unmount();
+    } finally {
+      globalThis.IntersectionObserver = origIO;
+      if (origVis) Object.defineProperty(document, "visibilityState", origVis);
     }
   });
 });
