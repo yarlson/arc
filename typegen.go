@@ -29,9 +29,18 @@ type tsEmitter struct {
 	defs  map[reflect.Type]string
 }
 
-// reservedTSNames are the names WriteTypes declares itself. Go types with
-// these names get a numeric suffix instead.
-var reservedTSNames = []string{"ArcRoutes", "ArcActions", "ArcParams", "ArcPath"}
+// reservedTSNames are the names WriteTypes declares itself, built-in types used
+// in generated output, and TypeScript keywords/intrinsics that cannot name an
+// interface. Colliding Go types get a numeric suffix instead.
+var reservedTSNames = []string{
+	"ArcRoutes", "ArcActions", "ArcParams", "ArcPath",
+	"Record", "Promise", "File",
+	"any", "bigint", "boolean", "never", "null", "number", "object", "string", "symbol", "undefined", "unknown", "void",
+	"break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+	"export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in", "instanceof",
+	"interface", "let", "new", "package", "private", "protected", "public", "return", "static", "super", "switch",
+	"this", "throw", "true", "try", "typeof", "var", "while", "with", "yield",
+}
 
 func newTSEmitter() *tsEmitter {
 	e := &tsEmitter{
@@ -56,6 +65,9 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 		return "File | null"
 	}
 	if t.Kind() == reflect.Pointer {
+		if implementsTextMarshaler(t) {
+			return "string | null"
+		}
 		return e.tsType(t.Elem()) + " | null"
 	}
 	if t == timeReflectType {
@@ -97,7 +109,11 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 		}
 		return elem + "[]"
 	case reflect.Map:
-		return fmt.Sprintf("Record<%s, %s>", e.tsType(t.Key()), e.tsType(t.Elem()))
+		key := e.tsType(t.Key())
+		if key != "string" && key != "number" {
+			key = "string"
+		}
+		return fmt.Sprintf("Record<%s, %s>", key, e.tsType(t.Elem()))
 	case reflect.Struct:
 		if t.NumField() == 0 {
 			return "Record<string, never>"
@@ -134,12 +150,13 @@ func implementsTextMarshaler(t reflect.Type) bool {
 	if t.Kind() == reflect.Interface {
 		return false
 	}
-	ptr := reflect.PointerTo(t)
-	// encoding/json prefers json.Marshaler over encoding.TextMarshaler.
-	if t.Implements(jsonMarshalerIface) || ptr.Implements(jsonMarshalerIface) {
+	// encoding/json prefers json.Marshaler over encoding.TextMarshaler, and
+	// only invokes pointer-receiver MarshalText when the value is addressable
+	// (such as a pointer field, checked before unwrapping reflect.Pointer).
+	if t.Implements(jsonMarshalerIface) {
 		return false
 	}
-	return t.Implements(textMarshalerIface) || ptr.Implements(textMarshalerIface)
+	return t.Implements(textMarshalerIface)
 }
 
 // sanitizeTSName turns Go reflect type names (including instantiated generics

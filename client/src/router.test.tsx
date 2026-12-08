@@ -2400,4 +2400,242 @@ describe("slice 1 reliability fixes", () => {
 
     await app.unmount();
   });
+
+  test("DeferStore resolves direct $defer-in-$defer cleanly for React 19 use(), rejections, and self-cycles", async () => {
+    function Inner({ promise }: { promise: Promise<string> }) {
+      return <span data-testid="val">{use(promise)}</span>;
+    }
+    function Page() {
+      const data = useLoaderData<{ item: Promise<string> }>();
+      return (
+        <Suspense fallback={<span data-testid="val">loading</span>}>
+          <Inner promise={data.item} />
+        </Suspense>
+      );
+    }
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{
+          url: "/nested",
+          chain: ["page"],
+          matches: [{ id: "page", data: { item: { $defer: 1 } } }],
+        }}
+      />
+    );
+    expect(app.text("val")).toBe("loading");
+
+    // Outer frame 1 resolves directly to pending $defer 2 -> stays suspended, does not render Promise object.
+    await act(async () => {
+      window.__ARC_PUSH__?.({ kind: "defer", id: 1, ok: true, value: { $defer: 2 } });
+    });
+    expect(app.text("val")).toBe("loading");
+
+    // Inner frame 2 fulfills -> React 19 use() unwraps to "resolved-inner".
+    await act(async () => {
+      window.__ARC_PUSH__?.({ kind: "defer", id: 2, ok: true, value: "resolved-inner" });
+    });
+    expect(app.text("val")).toBe("resolved-inner");
+    await app.unmount();
+
+    // Rejection of direct inner $defer and circular self-reference settle cleanly without unhandled rejections.
+    const rejStore = new DeferStore();
+    const pRej = rejStore.get(1);
+    rejStore.push({ kind: "defer", id: 1, ok: true, value: { $defer: 2 } });
+    rejStore.push({ kind: "defer", id: 2, ok: false, error: "inner failed" });
+    await expect(pRej).rejects.toThrow("inner failed");
+    expect((pRej as { status?: string }).status).toBe("rejected");
+
+    const cycStore = new DeferStore();
+    const pCyc = cycStore.get(1);
+    cycStore.push({ kind: "defer", id: 1, ok: true, value: { $defer: 1 } });
+    await expect(pCyc).rejects.toThrow("circular defer reference");
+  });
+
+  test("partial error frame prunes failed route head metadata while preserving ancestor layout head", async () => {
+    document.head.innerHTML = `<title>First Post</title><meta name="description" content="Post 1">`;
+    let latestHeadKeys: string[] = [];
+
+    function Root() {
+      const { state } = useRouterInternals();
+      latestHeadKeys = Object.keys(state.headByID).sort();
+      return (
+        <div>
+          <Link data-testid="go-404" to="/posts/999">Missing</Link>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          kind: "error",
+          url: "/posts/999",
+          chain: ["root", "post"],
+          matches: [],
+          heads: {},
+          error: { status: 404, message: "post not found", route: "post" },
+        }),
+        { status: 404, headers: { "Content-Type": "application/x-ndjson" } }
+      )) as unknown as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: Root,
+          post: {
+            component: () => <span data-testid="post">Post 1</span>,
+            error: ({ error }) => <span data-testid="err">{error.message}</span>,
+          },
+        })}
+        initialPayload={{
+          url: "/posts/1",
+          chain: ["root", "post"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "post", data: {} },
+          ],
+          heads: {
+            root: { title: "Site" },
+            post: { title: "First Post", description: "Post 1" },
+          },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    await app.click("go-404");
+    expect(app.text("err")).toBe("post not found");
+    expect(latestHeadKeys).toEqual(["root"]);
+    expect(document.title).toBe("Site");
+    expect(document.head.querySelector('meta[name="description"]')).toBeNull();
+
+    await app.unmount();
+  });
+
+  test("action started during pending navigation, in-flight revalidate vs action, and non-chain error frame ordering", async () => {
+    type Gate = { resolve: (res: Response) => void };
+    const gates: Record<string, Gate> = {};
+
+    function Page() {
+      const data = useLoaderData<{ version: string }>();
+      const { revalidate, error } = useNavigation();
+      const act = useAction<{ id: string }, unknown>("items.update");
+      return (
+        <div>
+          <span data-testid="ver">{data.version}</span>
+          <span data-testid="err">{error?.message ?? "none"}</span>
+          <Link data-testid="go-b" to="/b">B</Link>
+          <button data-testid="reval" onClick={() => void revalidate()}>Reval</button>
+          <button data-testid="act-mid-nav" onClick={() => void act.submit({ id: "mid-nav" })}>MidNav</button>
+          <button data-testid="act-reval-win" onClick={() => void act.submit({ id: "reval-win" })}>RevalWin</button>
+          <button data-testid="act-slow" onClick={() => void act.submit({ id: "slow" })}>Slow</button>
+          <button data-testid="act-err" onClick={() => void act.submit({ id: "err" })}>Err</button>
+        </div>
+      );
+    }
+
+    const mockFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/b") {
+        return new Promise<Response>((resolve) => {
+          gates.navB = { resolve };
+        });
+      }
+      if (url === "/a") {
+        return new Promise<Response>((resolve) => {
+          gates.revalA = { resolve };
+        });
+      }
+      const { id } = JSON.parse(String(init?.body ?? "{}")) as { id: string };
+      return new Promise<Response>((resolve) => {
+        gates[id] = { resolve };
+      });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          page: Page,
+          b: () => <span data-testid="page-b">Page B</span>,
+        })}
+        initialPayload={{ url: "/a", chain: ["page"], matches: [{ id: "page", data: { version: "v0" } }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. In-flight revalidate starts, newer action commits v1, then stale revalidate returns v0 -> stays v1.
+    await app.click("reval");
+    await app.click("act-reval-win");
+    await act(async () => {
+      gates["reval-win"].resolve(
+        ndjson(
+          { kind: "action", ok: true },
+          { kind: "init", url: "/a", chain: ["page"], matches: [{ id: "page", data: { version: "v1" } }] }
+        )
+      );
+    });
+    await flush();
+    expect(app.text("ver")).toBe("v1");
+
+    await act(async () => {
+      gates.revalA.resolve(
+        ndjson({ kind: "init", url: "/a", chain: ["page"], matches: [{ id: "page", data: { version: "v0-stale" } }] })
+      );
+    });
+    await flush();
+    expect(app.text("ver")).toBe("v1");
+
+    // 2. Slow action starts, newer action fails revalidation with non-chain error frame -> slow action cannot wipe error.
+    await app.click("act-slow");
+    await app.click("act-err");
+    await act(async () => {
+      gates.err.resolve(
+        ndjson(
+          { kind: "action", ok: true },
+          { kind: "error", error: { message: "reval exploded" } }
+        )
+      );
+    });
+    await flush();
+    expect(app.text("err")).toBe("reval exploded");
+
+    await act(async () => {
+      gates.slow.resolve(
+        ndjson(
+          { kind: "action", ok: true },
+          { kind: "init", url: "/a", chain: ["page"], matches: [{ id: "page", data: { version: "v-old" } }] }
+        )
+      );
+    });
+    await flush();
+    expect(app.text("err")).toBe("reval exploded");
+    expect(app.text("ver")).toBe("v1");
+
+    // 3. Navigation to /b starts, action submitted on /a while /b is in flight, /b commits, then /a action finishes -> stays on /b.
+    await app.click("go-b");
+    await app.click("act-mid-nav");
+    await act(async () => {
+      gates.navB.resolve(
+        ndjson({ kind: "init", url: "/b", chain: ["b"], matches: [{ id: "b", data: {} }] })
+      );
+    });
+    await flush();
+    expect(app.text("page-b")).toBe("Page B");
+
+    await act(async () => {
+      gates["mid-nav"].resolve(
+        ndjson(
+          { kind: "action", ok: true },
+          { kind: "init", url: "/a", chain: ["page"], matches: [{ id: "page", data: { version: "yank-back" } }] }
+        )
+      );
+    });
+    await flush();
+    expect(app.text("page-b")).toBe("Page B");
+
+    await app.unmount();
+  });
 });

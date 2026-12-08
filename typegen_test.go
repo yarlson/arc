@@ -271,17 +271,33 @@ func TestWriteTypesSanitizesGenericStructNames(t *testing.T) {
 }
 
 func TestWriteTypesMapsRawMessageAndTextMarshalers(t *testing.T) {
-	type payload struct {
-		Raw        json.RawMessage  `json:"raw"`
-		OptRaw     *json.RawMessage `json:"optRaw,omitempty"`
-		Bytes      []byte           `json:"bytes"`
-		Addr       netip.Addr       `json:"addr"`
-		ID         tgUUID           `json:"id"`
-		Code       tgPtrText        `json:"code"`
-		OptCode    *tgPtrText       `json:"optCode,omitempty"`
-		CustomJSON tgCustomJSON     `json:"customJson"`
-		At         time.Time        `json:"at"`
+	type Record struct {
+		Value string `json:"value"`
 	}
+	type payload struct {
+		Raw        json.RawMessage        `json:"raw"`
+		OptRaw     *json.RawMessage       `json:"optRaw,omitempty"`
+		Bytes      []byte                 `json:"bytes"`
+		Addr       netip.Addr             `json:"addr"`
+		ID         tgUUID                 `json:"id"`
+		Code       tgPtrText              `json:"code"`
+		OptCode    *tgPtrText             `json:"optCode,omitempty"`
+		CustomJSON tgCustomJSON           `json:"customJson"`
+		At         time.Time              `json:"at"`
+		ByAddrPtr  map[*netip.Addr]string `json:"byAddrPtr"`
+		Record     Record                 `json:"record"`
+	}
+	// Confirm Go's encoding/json actually serializes non-pointer tgPtrText as {}
+	// while *tgPtrText serializes as a string, matching the emitted TS types.
+	samplePtr := tgPtrText{raw: "abc"}
+	encoded, err := json.Marshal(payload{Code: tgPtrText{raw: "val"}, OptCode: &samplePtr})
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"code":{}`) || !strings.Contains(string(encoded), `"optCode":"abc"`) {
+		t.Fatalf("unexpected encoding/json behavior for tgPtrText: %s", encoded)
+	}
+
 	app := arc.New()
 	arc.Page(app, "/special", "special", func(ctx context.Context, w *arc.Responder, r *http.Request) (payload, error) {
 		return payload{}, nil
@@ -299,13 +315,19 @@ func TestWriteTypesMapsRawMessageAndTextMarshalers(t *testing.T) {
 		"bytes: string;",
 		"addr: string;",
 		"id: string;",
-		"code: string;",
+		"code: tgPtrText;",
 		"optCode?: string | null;",
 		"customJson: tgCustomJSON;",
 		"at: string;",
+		"byAddrPtr: Record<string, string>;",
+		"export interface Record2 {",
+		"record: Record2;",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in generated types:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "export interface Record {") {
+		t.Errorf("Go struct Record shadowed built-in TS Record:\n%s", got)
 	}
 }

@@ -534,12 +534,31 @@ func jsonFieldName(f reflect.StructField) string {
 	return f.Name
 }
 
+func isSupportedFormScalar(t reflect.Type) bool {
+	if reflect.PointerTo(t).Implements(textUnmarshalerIface) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
+}
+
 func assignFormScalar(fv reflect.Value, raw string) error {
 	if fv.Kind() == reflect.Pointer {
-		if raw == "" && (fv.Type().Elem().Kind() != reflect.String || fv.Type().Implements(textUnmarshalerIface)) {
+		elem := fv.Type().Elem()
+		if !isSupportedFormScalar(elem) {
+			return fmt.Errorf("unsupported form field type %s", fv.Type())
+		}
+		if raw == "" && (elem.Kind() != reflect.String || fv.Type().Implements(textUnmarshalerIface)) {
 			return nil
 		}
-		ptr := reflect.New(fv.Type().Elem())
+		ptr := reflect.New(elem)
 		if err := assignFormScalar(ptr.Elem(), raw); err != nil {
 			return err
 		}

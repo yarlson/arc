@@ -346,7 +346,8 @@ func TestActionFormDecodingSlicesTextUnmarshalerOptionalPointersAndErrors(t *tes
 		Note    string   `json:"note"`
 	}
 	type unsupportedFormIn struct {
-		Meta map[string]string `json:"meta"`
+		Meta    map[string]string  `json:"meta"`
+		OptMeta *map[string]string `json:"optMeta"`
 	}
 
 	app := arc.New()
@@ -449,6 +450,11 @@ func TestActionFormDecodingSlicesTextUnmarshalerOptionalPointersAndErrors(t *tes
 	}
 	if errFrame.Kind != "action" || errFrame.OK || errFrame.Error != "invalid action input" {
 		t.Fatalf("unexpected 400 NDJSON frame: %+v", errFrame)
+	}
+	// Empty value for pointer-to-unsupported field also returns 400 (never silently nil).
+	rec3b := postForm("forms.unsupported", url.Values{"optMeta": {""}}, true)
+	if rec3b.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty pointer-to-unsupported form field, got %d: %s", rec3b.Code, rec3b.Body.String())
 	}
 
 	// 4. Non-NDJSON bad input keeps plain text 400.

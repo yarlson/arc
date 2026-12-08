@@ -602,8 +602,8 @@ export function ArcProvider({
   stateRef.current = state;
   const navAbortRef = useRef<AbortController | null>(null);
   const navSeqRef = useRef(0);
-  const actionSeqRef = useRef(0);
-  const appliedActionSeqRef = useRef(0);
+  const updateSeqRef = useRef(0);
+  const appliedUpdateSeqRef = useRef(0);
 
   const pendingActionsRef = useRef<PendingAction[]>([]);
   const pendingActionIDRef = useRef(1);
@@ -714,9 +714,13 @@ export function ArcProvider({
       routeError: ArcError | null = null
     ) => {
       const reloaded = new Set((frame.matches ?? []).map((m) => m.id));
+      const activeRouteError = routeError?.route ? routeError : null;
+      const errIdx = activeRouteError?.route ? frame.chain.indexOf(activeRouteError.route) : -1;
       const mergeHeads = (prevHeadByID: Record<string, ArcHead>): Record<string, ArcHead> => {
         const next: Record<string, ArcHead> = {};
-        for (const id of frame.chain) {
+        for (let i = 0; i < frame.chain.length; i++) {
+          if (errIdx !== -1 && i >= errIdx) break;
+          const id = frame.chain[i];
           if (frame.heads !== undefined && id in frame.heads) {
             next[id] = frame.heads[id];
           } else if ((frame.heads === undefined || !reloaded.has(id)) && id in prevHeadByID) {
@@ -754,14 +758,10 @@ export function ArcProvider({
             }
           }
           const nextLayoutKeys = { ...(frame.layoutKeys ?? {}) };
-          const activeRouteError = routeError?.route ? routeError : null;
-          if (activeRouteError?.route) {
-            const errIdx = frame.chain.indexOf(activeRouteError.route);
-            if (errIdx !== -1) {
-              for (let i = errIdx; i < frame.chain.length; i++) {
-                delete nextData[frame.chain[i]];
-                delete nextLayoutKeys[frame.chain[i]];
-              }
+          if (errIdx !== -1) {
+            for (let i = errIdx; i < frame.chain.length; i++) {
+              delete nextData[frame.chain[i]];
+              delete nextLayoutKeys[frame.chain[i]];
             }
           }
           return {
@@ -924,21 +924,44 @@ export function ArcProvider({
       opts?: NavigateOptions & { fromPopState?: boolean; revalidate?: boolean }
     ): Promise<void> => {
       navAbortRef.current?.abort();
-      navSeqRef.current++;
-      appliedActionSeqRef.current = 0;
+      const isReval = Boolean(opts?.revalidate);
+      let myNavSeq = navSeqRef.current;
+      let myUpdateSeq = 0;
+      if (isReval) {
+        myUpdateSeq = ++updateSeqRef.current;
+      } else {
+        myNavSeq = ++navSeqRef.current;
+        appliedUpdateSeqRef.current = 0;
+      }
+      let appliedReval = false;
       const controller = new AbortController();
       navAbortRef.current = controller;
+
+      const canApply = () =>
+        !controller.signal.aborted &&
+        (!isReval || (myNavSeq === navSeqRef.current && myUpdateSeq >= appliedUpdateSeqRef.current));
+      const markCommitted = () => {
+        if (isReval) {
+          appliedUpdateSeqRef.current = myUpdateSeq;
+          appliedReval = true;
+        } else {
+          // Advance navSeq on commit as well so an action submitted on the old
+          // page while this navigation was in flight cannot overwrite it.
+          navSeqRef.current++;
+          appliedUpdateSeqRef.current = 0;
+        }
+      };
 
       setState((prev) => ({
         ...prev,
         navigating: true,
-        pendingUrl: opts?.revalidate ? null : to,
+        pendingUrl: isReval ? null : to,
       }));
 
       const headers: Record<string, string> = {
         Accept: "application/x-ndjson",
       };
-      const loadedHeader = opts?.revalidate ? "" : buildLoadedHeader(stateRef.current);
+      const loadedHeader = isReval ? "" : buildLoadedHeader(stateRef.current);
       if (loadedHeader) {
         headers["X-Arc-Loaded"] = loadedHeader;
       }
@@ -946,10 +969,10 @@ export function ArcProvider({
       const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
       const hash = hashIndex === -1 ? "" : to.slice(hashIndex);
       const history: HistoryUpdate =
-        opts?.fromPopState || opts?.revalidate ? "none" : opts?.replace ? "replace" : "push";
+        opts?.fromPopState || isReval ? "none" : opts?.replace ? "replace" : "push";
 
       // Check bounded prefetch cache (supports both completed and in-flight prefetches).
-      if (!opts?.revalidate) {
+      if (!isReval) {
         const cached = prefetchCacheRef.current.get(path);
         if (
           cached &&
@@ -967,6 +990,7 @@ export function ArcProvider({
             }
             if (cached.error) {
               if (cached.errorPayload) {
+                markCommitted();
                 applyInitFrame(cached.errorPayload, cached.store, history, hash, cached.error);
               } else {
                 setError(cached.error);
@@ -983,6 +1007,7 @@ export function ArcProvider({
               return;
             }
             if (cached.init) {
+              markCommitted();
               applyInitFrame(cached.init, cached.store, history, hash);
               cached.callbacks = {
                 onInit: () => {},
@@ -998,15 +1023,22 @@ export function ArcProvider({
             // Still in flight: attach callbacks to stream without a second HTTP request.
             cached.callbacks = {
               onInit: (init, s) => {
-                if (!controller.signal.aborted) applyInitFrame(init, s, history, hash);
+                if (!controller.signal.aborted) {
+                  markCommitted();
+                  applyInitFrame(init, s, history, hash);
+                }
               },
               onRedirect: (loc) => {
                 if (!controller.signal.aborted) void navigate(loc, { replace: true });
               },
               onError: (error, payload, s) => {
                 if (controller.signal.aborted) return;
-                if (payload) applyInitFrame(payload, s, history, hash, error);
-                else setError(error);
+                if (payload) {
+                  markCommitted();
+                  applyInitFrame(payload, s, history, hash, error);
+                } else {
+                  setError(error);
+                }
               },
               onDefer: (f, s) => {
                 if (!controller.signal.aborted) pushDefer(s, null, f);
@@ -1020,7 +1052,7 @@ export function ArcProvider({
         }
       }
 
-      const req = trace(opts?.revalidate ? "revalidate" : "navigation", to);
+      const req = trace(isReval ? "revalidate" : "navigation", to);
       const markAborted = () => {
         if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
       };
@@ -1035,7 +1067,10 @@ export function ArcProvider({
         if (!isNDJSONResponse(res)) {
           const error = await responseError(res);
           req?.update({ end: performance.now(), error: error.message });
-          setError(error);
+          if (canApply()) {
+            if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
+            setError(error);
+          }
           return;
         }
         const navStore = new DeferStore();
@@ -1046,15 +1081,20 @@ export function ArcProvider({
           }
           if (frame.kind === "redirect" && typeof frame.location === "string") {
             req?.update({ end: performance.now(), result: { redirect: frame.location } });
-            void navigate(frame.location, { replace: true });
+            if (canApply()) {
+              void navigate(frame.location, { replace: true });
+            }
             return;
           }
           if (frame.kind === "error") {
             const error = frameError(frame, res.status);
             req?.update({ end: performance.now(), error: error.message });
+            if (!canApply()) return;
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
+              markCommitted();
               applyInitFrame(frame as unknown as InitPayload, navStore, history, hash, error);
             } else {
+              if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
               setError(error);
             }
             return;
@@ -1062,11 +1102,15 @@ export function ArcProvider({
           if (frame.kind === "init") {
             const init = frame as unknown as InitPayload;
             req?.update({ end: performance.now(), loaders: init.dev?.timingMs });
+            if (!canApply()) return;
+            markCommitted();
             applyInitFrame(init, navStore, history, hash);
             return;
           }
           if (frame.kind === "defer") {
-            pushDefer(navStore, req, frame as unknown as DeferFrame);
+            if (!isReval || (appliedReval && canApply())) {
+              pushDefer(navStore, req, frame as unknown as DeferFrame);
+            }
           }
         });
       } catch (err: unknown) {
@@ -1076,7 +1120,10 @@ export function ArcProvider({
         }
         const message = err instanceof Error ? err.message : String(err);
         req?.update({ end: performance.now(), error: message });
-        setError({ message });
+        if (canApply()) {
+          if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
+          setError({ message });
+        }
       }
     },
     [applyInitFrame, fetchFn, pushDefer, setError, trace]
@@ -1142,10 +1189,10 @@ export function ArcProvider({
 
       const actionID = pendingActionIDRef.current++;
       const myNavSeq = navSeqRef.current;
-      const myActionSeq = ++actionSeqRef.current;
+      const myUpdateSeq = ++updateSeqRef.current;
       let appliedRouteUpdate = false;
       const canApplyRouteUpdate = () =>
-        myNavSeq === navSeqRef.current && myActionSeq >= appliedActionSeqRef.current;
+        myNavSeq === navSeqRef.current && myUpdateSeq >= appliedUpdateSeqRef.current;
       clearPrefetchCache();
       notifyPendingActions([...pendingActionsRef.current, { id: actionID, name, payload }]);
 
@@ -1198,7 +1245,8 @@ export function ArcProvider({
               fields,
             };
             req?.update({ end: performance.now(), result: frame.data, error: actionResult.error });
-            if (frame.dev && myNavSeq === navSeqRef.current) {
+            if (frame.dev && canApplyRouteUpdate()) {
+              appliedUpdateSeqRef.current = myUpdateSeq;
               setError({ ...(frame.dev as ArcError), status: res.status });
             }
             if (typeof frame.redirect === "string" && frame.redirect !== "") {
@@ -1209,7 +1257,7 @@ export function ArcProvider({
           if (frame.kind === "redirect" && typeof frame.location === "string") {
             sawInitOrRedirect = true;
             if (canApplyRouteUpdate()) {
-              appliedActionSeqRef.current = myActionSeq;
+              appliedUpdateSeqRef.current = myUpdateSeq;
               appliedRouteUpdate = true;
               void navigate(frame.location, { replace: true });
             }
@@ -1220,7 +1268,7 @@ export function ArcProvider({
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
               sawInitOrRedirect = true;
               if (canApplyRouteUpdate()) {
-                appliedActionSeqRef.current = myActionSeq;
+                appliedUpdateSeqRef.current = myUpdateSeq;
                 appliedRouteUpdate = true;
                 const errPayload = frame as unknown as InitPayload;
                 applyInitFrame(
@@ -1232,6 +1280,7 @@ export function ArcProvider({
                 );
               }
             } else if (canApplyRouteUpdate()) {
+              appliedUpdateSeqRef.current = myUpdateSeq;
               setError(error);
             }
             return;
@@ -1239,7 +1288,7 @@ export function ArcProvider({
           if (frame.kind === "init") {
             sawInitOrRedirect = true;
             if (canApplyRouteUpdate()) {
-              appliedActionSeqRef.current = myActionSeq;
+              appliedUpdateSeqRef.current = myUpdateSeq;
               appliedRouteUpdate = true;
               const init = frame as unknown as InitPayload;
               req?.update({ loaders: init.dev?.timingMs });
@@ -1255,7 +1304,7 @@ export function ArcProvider({
         });
 
         if (pendingRedirect && !sawInitOrRedirect && canApplyRouteUpdate()) {
-          appliedActionSeqRef.current = myActionSeq;
+          appliedUpdateSeqRef.current = myUpdateSeq;
           void navigate(pendingRedirect, { replace: true });
         }
 
