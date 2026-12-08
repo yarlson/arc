@@ -89,6 +89,13 @@ func (res *Responder) SetCacheControl(cc CacheControl) {
 	res.mu.Unlock()
 }
 
+// ClearClientCache instructs the client runtime to purge all cached route
+// responses, prefetches, query cache entries, and history snapshots (for
+// example after login, logout, or tenant switching).
+func (res *Responder) ClearClientCache() {
+	res.SetHeader("X-Arc-Clear-Cache", "1")
+}
+
 func mergeResponders(responders []*Responder) *Responder {
 	merged := newResponder()
 	for _, b := range responders {
@@ -112,10 +119,14 @@ func (res *Responder) apply(dst http.Header) {
 }
 
 func (res *Responder) applyPage(dst http.Header) {
-	res.applyInternal(dst, true)
+	res.applyInternal(dst, true, "Accept", "X-Arc-Loaded", "X-Arc-Only")
 }
 
-func (res *Responder) applyInternal(dst http.Header, includeCache bool) {
+func (res *Responder) applyQuery(dst http.Header) {
+	res.applyInternal(dst, true, "Accept")
+}
+
+func (res *Responder) applyInternal(dst http.Header, includeCache bool, varyTokens ...string) {
 	if res == nil {
 		return
 	}
@@ -146,8 +157,8 @@ func (res *Responder) applyInternal(dst http.Header, includeCache bool) {
 	hasSetCookie := len(res.cookies) > 0 || len(dst.Values("Set-Cookie")) > 0
 	if cc, noStore, ok := formatMergedCacheControl(policies, hasSetCookie); ok {
 		dst.Set("Cache-Control", cc)
-		if !noStore {
-			addVaryTokens(dst, "Accept", "X-Arc-Loaded")
+		if !noStore && len(varyTokens) > 0 {
+			addVaryTokens(dst, varyTokens...)
 		}
 	}
 }

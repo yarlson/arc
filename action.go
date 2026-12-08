@@ -301,6 +301,10 @@ func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, resp *
 	}
 	_ = rc.Flush()
 
+	if redirectTo == "" && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Arc-Revalidate")), "none") {
+		return
+	}
+
 	revalPath := redirectTo
 	if revalPath == "" {
 		if candidate, ok := sanitizeRelativePath(r.Header.Get("X-Arc-Route")); ok {
@@ -452,6 +456,10 @@ func decodeMultipartFiles(form *multipart.Form, dst any) {
 }
 
 func decodeFormValues(values url.Values, dst any) error {
+	return decodeValues(values, dst, true)
+}
+
+func decodeValues(values url.Values, dst any, allowFileFields bool) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return badInputError{err: fmt.Errorf("destination must be non-nil pointer")}
@@ -467,6 +475,13 @@ func decodeFormValues(values url.Values, dst any) error {
 			continue
 		}
 		if field.Type == fileHeaderPtrType || field.Type == fileHeaderSliceType {
+			if allowFileFields {
+				continue
+			}
+			key := jsonFieldName(field)
+			if key != "-" && values.Has(key) {
+				return badInputError{err: fmt.Errorf("field %s: file upload not supported in query parameters", key)}
+			}
 			continue
 		}
 		key := jsonFieldName(field)

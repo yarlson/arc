@@ -23,7 +23,8 @@ type failure struct {
 	Message string `json:"message"`
 	Route   string `json:"route,omitempty"`
 	Action  string `json:"action,omitempty"`
-	// Source is where the route, action, or deferred value was registered.
+	Query   string `json:"query,omitempty"`
+	// Source is where the route, action, query, or deferred value was registered.
 	Source string `json:"source,omitempty"`
 	// Location is the line that panicked, if the failure is a panic.
 	Location string         `json:"location,omitempty"`
@@ -118,6 +119,9 @@ func (a *App) logFailureDetails(msg string, r *http.Request, f failure) {
 	}
 	if f.Action != "" {
 		attrs = append(attrs, "action", f.Action)
+	}
+	if f.Query != "" {
+		attrs = append(attrs, "query", f.Query)
 	}
 	if f.Source != "" {
 		attrs = append(attrs, "source", f.Source)
@@ -287,6 +291,18 @@ func (a *App) handleDevManifest(w http.ResponseWriter, r *http.Request) {
 			actions[i].InputExample = example
 		}
 	}
+	queries := make([]devManifestAction, len(a.queries))
+	for i, q := range a.queries {
+		queries[i] = devManifestAction{
+			Name:   q.name,
+			Input:  q.inType.String(),
+			Output: q.outType.String(),
+			Source: q.source,
+		}
+		if example, err := json.Marshal(reflect.New(q.inType).Elem().Interface()); err == nil {
+			queries[i].InputExample = example
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes, "actions": actions})
+	_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes, "actions": actions, "queries": queries})
 }

@@ -296,7 +296,7 @@ type panicError struct {
 
 func (e *panicError) Error() string { return fmt.Sprintf("panic: %v", e.value) }
 
-func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry, stream *deferStream) (chainResult, error) {
+func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded map[string]loadedEntry, only map[string]bool, stream *deferStream) (chainResult, error) {
 	chain := leaf.chain()
 	results := make([]matchPayload, len(chain))
 	errs := make([]error, len(chain))
@@ -314,6 +314,9 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			key := layoutInstanceKey(r, chain, i)
 			layoutKeys[node.ID] = key
 			skipped[i] = shouldSkipLayout(node, key, loaded)
+		}
+		if len(only) > 0 && !only[node.ID] {
+			skipped[i] = true
 		}
 		if skipped[i] {
 			if node.cache != nil {
