@@ -601,6 +601,9 @@ export function ArcProvider({
   const stateRef = useRef(state);
   stateRef.current = state;
   const navAbortRef = useRef<AbortController | null>(null);
+  const navSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const appliedActionSeqRef = useRef(0);
 
   const pendingActionsRef = useRef<PendingAction[]>([]);
   const pendingActionIDRef = useRef(1);
@@ -710,7 +713,19 @@ export function ArcProvider({
       hash = "",
       routeError: ArcError | null = null
     ) => {
-      const headByID = { ...stateRef.current.headByID, ...frame.heads };
+      const reloaded = new Set((frame.matches ?? []).map((m) => m.id));
+      const mergeHeads = (prevHeadByID: Record<string, ArcHead>): Record<string, ArcHead> => {
+        const next: Record<string, ArcHead> = {};
+        for (const id of frame.chain) {
+          if (frame.heads !== undefined && id in frame.heads) {
+            next[id] = frame.heads[id];
+          } else if ((frame.heads === undefined || !reloaded.has(id)) && id in prevHeadByID) {
+            next[id] = prevHeadByID[id];
+          }
+        }
+        return next;
+      };
+      const headByID = mergeHeads(stateRef.current.headByID);
       if (frame.heads) {
         applyHead(resolveHead(frame.chain, headByID));
       } else if (frame.title) {
@@ -726,9 +741,17 @@ export function ArcProvider({
       }
       startTransition(() => {
         setState((prev) => {
-          const nextData: Record<string, unknown> = { ...prev.dataByID };
+          const active = new Set(frame.chain);
+          const nextData: Record<string, unknown> = {};
+          for (const id of frame.chain) {
+            if (id in prev.dataByID) {
+              nextData[id] = prev.dataByID[id];
+            }
+          }
           for (const m of frame.matches ?? []) {
-            nextData[m.id] = reviveData(m.data, store);
+            if (active.has(m.id)) {
+              nextData[m.id] = reviveData(m.data, store);
+            }
           }
           const nextLayoutKeys = { ...(frame.layoutKeys ?? {}) };
           const activeRouteError = routeError?.route ? routeError : null;
@@ -753,7 +776,7 @@ export function ArcProvider({
             routeError: activeRouteError,
             buildError: prev.buildError,
             dev: frame.dev ?? prev.dev,
-            headByID: { ...prev.headByID, ...frame.heads },
+            headByID: mergeHeads(prev.headByID),
             revision: prev.revision + 1,
           };
         });
@@ -901,6 +924,8 @@ export function ArcProvider({
       opts?: NavigateOptions & { fromPopState?: boolean; revalidate?: boolean }
     ): Promise<void> => {
       navAbortRef.current?.abort();
+      navSeqRef.current++;
+      appliedActionSeqRef.current = 0;
       const controller = new AbortController();
       navAbortRef.current = controller;
 
@@ -1116,6 +1141,11 @@ export function ArcProvider({
       const req = trace("action", name, payload);
 
       const actionID = pendingActionIDRef.current++;
+      const myNavSeq = navSeqRef.current;
+      const myActionSeq = ++actionSeqRef.current;
+      let appliedRouteUpdate = false;
+      const canApplyRouteUpdate = () =>
+        myNavSeq === navSeqRef.current && myActionSeq >= appliedActionSeqRef.current;
       clearPrefetchCache();
       notifyPendingActions([...pendingActionsRef.current, { id: actionID, name, payload }]);
 
@@ -1168,7 +1198,7 @@ export function ArcProvider({
               fields,
             };
             req?.update({ end: performance.now(), result: frame.data, error: actionResult.error });
-            if (frame.dev) {
+            if (frame.dev && myNavSeq === navSeqRef.current) {
               setError({ ...(frame.dev as ArcError), status: res.status });
             }
             if (typeof frame.redirect === "string" && frame.redirect !== "") {
@@ -1178,39 +1208,54 @@ export function ArcProvider({
           }
           if (frame.kind === "redirect" && typeof frame.location === "string") {
             sawInitOrRedirect = true;
-            void navigate(frame.location, { replace: true });
+            if (canApplyRouteUpdate()) {
+              appliedActionSeqRef.current = myActionSeq;
+              appliedRouteUpdate = true;
+              void navigate(frame.location, { replace: true });
+            }
             return;
           }
           if (frame.kind === "error") {
             const error = frameError(frame, res.status >= 400 ? res.status : 500);
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
               sawInitOrRedirect = true;
-              const errPayload = frame as unknown as InitPayload;
-              applyInitFrame(
-                errPayload,
-                revalStore,
-                errPayload.url !== stateRef.current.url ? "push" : "none",
-                "",
-                error
-              );
-            } else {
+              if (canApplyRouteUpdate()) {
+                appliedActionSeqRef.current = myActionSeq;
+                appliedRouteUpdate = true;
+                const errPayload = frame as unknown as InitPayload;
+                applyInitFrame(
+                  errPayload,
+                  revalStore,
+                  errPayload.url !== stateRef.current.url ? "push" : "none",
+                  "",
+                  error
+                );
+              }
+            } else if (canApplyRouteUpdate()) {
               setError(error);
             }
             return;
           }
           if (frame.kind === "init") {
             sawInitOrRedirect = true;
-            const init = frame as unknown as InitPayload;
-            req?.update({ loaders: init.dev?.timingMs });
-            applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
+            if (canApplyRouteUpdate()) {
+              appliedActionSeqRef.current = myActionSeq;
+              appliedRouteUpdate = true;
+              const init = frame as unknown as InitPayload;
+              req?.update({ loaders: init.dev?.timingMs });
+              applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
+            }
             return;
           }
           if (frame.kind === "defer") {
-            pushDefer(revalStore, req, frame as unknown as DeferFrame);
+            if (appliedRouteUpdate && canApplyRouteUpdate()) {
+              pushDefer(revalStore, req, frame as unknown as DeferFrame);
+            }
           }
         });
 
-        if (pendingRedirect && !sawInitOrRedirect) {
+        if (pendingRedirect && !sawInitOrRedirect && canApplyRouteUpdate()) {
+          appliedActionSeqRef.current = myActionSeq;
           void navigate(pendingRedirect, { replace: true });
         }
 

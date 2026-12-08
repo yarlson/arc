@@ -55,9 +55,10 @@ export class DeferStore {
     this.get(id);
     const entry = this.entries.get(id)!;
     if (entry.promise.status === "pending") {
+      const revived = reviveData(value, this);
       entry.promise.status = "fulfilled";
-      entry.promise.value = value;
-      entry.resolve(value);
+      entry.promise.value = revived;
+      entry.resolve(revived);
     }
   }
 
@@ -76,7 +77,7 @@ export class DeferStore {
 }
 
 export function reviveData(value: unknown, store: DeferStore): unknown {
-  if (value === null || typeof value !== "object") return value;
+  if (value === null || typeof value !== "object" || value instanceof Promise) return value;
   if (Array.isArray(value)) return value.map((item) => reviveData(item, store));
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
