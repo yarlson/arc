@@ -30,9 +30,13 @@ Running `go run . -typegen web/src/arc.gen.ts` emits interfaces in under 1 ms:
 | `[]*multipart.FileHeader` | `File[]` |
 | anonymous embedded struct | flattened fields |
 
-The file also contains `ArcParams`, the path parameters of each route, and `ArcPath`, a template literal type that matches the URL of every page:
+The file also contains `ArcActions`, `ArcQueries` (for `arc.Query`), `ArcParams` (the path parameters of each route), and `ArcPath` (a template literal type that matches the URL of every page):
 
 ```ts
+export interface ArcQueries {
+  "users.search": { input: SearchInput; output: User[] };
+}
+
 export interface ArcParams {
   "project": { id: string };
   "tasks": { id: string };
@@ -46,17 +50,20 @@ export type ArcPath = `/` | `/projects/${string}/tasks`;
 Pass the generated types to `createTypedHooks`:
 
 ```tsx
-const { useLoaderData, useAction, useParams, usePrefetch, Link, Form } =
-  createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
+const { useLoaderData, useAction, useQuery, useParams, useHref, usePrefetch, Link, NavLink, Form } =
+  createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath, ArcQueries>();
 
 const project = useLoaderData("project"); // ProjectData, also from a child route
 const { id } = useParams("tasks");        // { id: string }
+const users = useQuery("users.search", { q: "ada" });
+const href = useHref();                   // href("tasks", { params: { id }, search: { tab: "open" } })
 const prefetch = usePrefetch();           // accepts ArcHref<ArcPath>
 <Link to={`/projects/${id}/settings`}>Settings</Link> // must match ArcPath, optionally with ?query or #hash
-<Form action="tasks.create" onResult={(res) => { /* res.data is typed */ }}>…</Form>       // must be a key of ArcActions
+<NavLink route="tasks" params={{ id }}>Tasks</NavLink>
+<Form action="tasks.create" onResult={(res) => { /* res.data is typed */ }}>…</Form> // must be a key of ArcActions
 ```
 
-`ArcParams` and `ArcPath` are optional. `createTypedHooks<ArcRoutes, ArcActions>()` still works.
+`ArcParams`, `ArcPath`, and `ArcQueries` are optional. `createTypedHooks<ArcRoutes, ArcActions>()` still works.
 
 ## Automatic Dev Sync with `arcVite`
 

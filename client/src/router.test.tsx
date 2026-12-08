@@ -3607,3 +3607,459 @@ describe("slice 3 router ergonomics", () => {
     }
   });
 });
+
+describe("slice 3 review regressions", () => {
+  test("useQuery does not refetch/loop on dev 500 state updates; concurrent WhenVisible blocks both settle and failure keeps fallback; usePoll never aborts Link navigation", async () => {
+    let queryCalls = 0;
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    let releaseNav!: () => void;
+    let navAborted = false;
+    const observers: Array<(entries: IntersectionObserverEntry[]) => void> = [];
+    const origIO = globalThis.IntersectionObserver;
+    class MultiIO {
+      constructor(cb: (entries: IntersectionObserverEntry[]) => void) {
+        observers.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    globalThis.IntersectionObserver = MultiIO as unknown as typeof IntersectionObserver;
+
+    function Page() {
+      const q = useQuery<{ q: string }, string[]>("broken", { q: "x" });
+      const nav = useNavigation();
+      usePoll(15, { only: ["live"], pauseInBackground: false });
+      return (
+        <div>
+          <span data-testid="qerr">{q.error ?? "none"}</span>
+          <span data-testid="url">{nav.url}</span>
+          <Link data-testid="go-next" to="/next">Next</Link>
+          <WhenVisible only="a" fallback={<span data-testid="wv-a">wait-a</span>}>
+            <span data-testid="wv-a">ok-a</span>
+          </WhenVisible>
+          <WhenVisible only="b" fallback={<span data-testid="wv-b">wait-b</span>}>
+            <span data-testid="wv-b">ok-b</span>
+          </WhenVisible>
+          <WhenVisible only="fail" fallback={<span data-testid="wv-fail">wait-fail</span>}>
+            <span data-testid="wv-fail">ok-fail</span>
+          </WhenVisible>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/_arc/query/broken")) {
+        queryCalls++;
+        return new Response(
+          JSON.stringify({ ok: false, error: "boom", dev: { message: "boom", query: "broken" } }),
+          { status: 500, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      if (hdrs["X-Arc-Only"] === "a") {
+        await new Promise<void>((r) => (releaseA = r));
+        return ndjson({ kind: "init", url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }] });
+      }
+      if (hdrs["X-Arc-Only"] === "b") {
+        await new Promise<void>((r) => (releaseB = r));
+        return ndjson({ kind: "init", url: "/p", chain: ["page"], matches: [{ id: "page", data: {} }] });
+      }
+      if (hdrs["X-Arc-Only"] === "fail") {
+        return new Response("server down", { status: 500 });
+      }
+      if (url === "/next") {
+        init?.signal?.addEventListener("abort", () => {
+          navAborted = true;
+        });
+        await new Promise<void>((r) => (releaseNav = r));
+        return ndjson({ kind: "init", url: "/next", chain: ["page"], matches: [{ id: "page", data: {} }] });
+      }
+      return ndjson({ kind: "init", url, chain: ["page"], matches: [{ id: "page", data: {} }] });
+    }) as typeof fetch;
+
+    try {
+      const app = await mount(
+        <ArcProvider
+          routes={defineRoutes({ page: Page })}
+          initialPayload={{
+            url: "/p",
+            chain: ["page"],
+            matches: [{ id: "page", data: {} }],
+            dev: { timingMs: {}, viteOrigin: "", generation: "1" },
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+      await flush();
+      // Dev 500 updated ctx.state.error, which MUST NOT re-trigger useQuery.
+      expect(app.text("qerr")).toBe("boom");
+      expect(queryCalls).toBe(1);
+
+      // Fire all three WhenVisible observers simultaneously; resolve B before A so out-of-order commits are tested.
+      await act(async () => {
+        for (const cb of observers) cb([{ isIntersecting: true } as IntersectionObserverEntry]);
+      });
+      await flush();
+      // Failing WhenVisible must stay on fallback.
+      expect(app.text("wv-fail")).toBe("wait-fail");
+
+      releaseB();
+      await flush();
+      expect(app.text("wv-b")).toBe("ok-b");
+
+      releaseA();
+      await flush();
+      expect(app.text("wv-a")).toBe("ok-a");
+
+      // Start user navigation while usePoll ticks in background -> poll MUST NOT abort the Link navigation!
+      await app.click("go-next");
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(navAborted).toBe(false);
+      releaseNav();
+      await flush();
+      expect(app.text("url")).toBe("/next");
+
+      await app.unmount();
+    } finally {
+      globalThis.IntersectionObserver = origIO;
+    }
+  });
+
+  test("createTypedHooks handles Record<string, never> parameterless routes under strict tsc and rejects missing required params", async () => {
+    type GenRoutes = { root: { app: string }; home: { ok: boolean }; tasks: { count: number } };
+    type GenActions = { "tasks.create": { input: { title: string }; output: { id: number } } };
+    type GenParams = {
+      root: Record<string, never>;
+      home: Record<string, never>;
+      tasks: { id: string };
+    };
+    type GenPath = "/" | `/projects/${string}/tasks`;
+    type GenQueries = { "tasks.search": { input: { q: string }; output: string[] } };
+
+    const Typed = createTypedHooks<GenRoutes, GenActions, GenParams, GenPath, GenQueries>();
+    // Untyped default TParams fallback must still accept optional params.
+    const FallbackTyped = createTypedHooks<GenRoutes, GenActions>();
+
+    let resolvedHome = "";
+    let resolvedHomeSearch = "";
+    let resolvedTasks = "";
+
+    function TypeCheckPage() {
+      const href = Typed.useHref();
+      const fallbackHref = FallbackTyped.useHref();
+      resolvedHome = href("home");
+      resolvedHomeSearch = href("home", { search: { tab: "all" } });
+      resolvedTasks = href("tasks", { params: { id: 42 }, hash: "list" });
+      void fallbackHref("home");
+      void fallbackHref("tasks", { params: { id: "7" } });
+
+      // Compile-time negative checks verifying required params are enforced:
+      const _verifyCompileErrors = () => {
+        // @ts-expect-error missing required params for parameterized route
+        href("tasks");
+        // @ts-expect-error missing required params prop on typed Link
+        return <Typed.Link route="tasks">bad</Typed.Link>;
+      };
+      void _verifyCompileErrors;
+
+      return (
+        <div>
+          <Typed.Link data-testid="home-link" route="home" search={{ tab: "1" }}>Home</Typed.Link>
+          <Typed.NavLink data-testid="home-nav" route="home" end>HomeNav</Typed.NavLink>
+          <Typed.Link data-testid="tasks-link" route="tasks" params={{ id: 42 }}>Tasks</Typed.Link>
+          <Typed.Link data-testid="to-link" to="/projects/9/tasks">RawTo</Typed.Link>
+        </div>
+      );
+    }
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ home: TypeCheckPage })}
+        initialPayload={{
+          url: "/",
+          chain: ["home"],
+          matches: [{ id: "home", data: { ok: true } }],
+          patterns: { root: "/", home: "/{$}", tasks: "/projects/{id}/tasks" },
+        }}
+      />
+    );
+    expect(resolvedHome).toBe("/");
+    expect(resolvedHomeSearch).toBe("/?tab=all");
+    expect(resolvedTasks).toBe("/projects/42/tasks#list");
+    expect(app.rootEl.querySelector('[data-testid="home-link"]')?.getAttribute("href")).toBe("/?tab=1");
+    expect(app.rootEl.querySelector('[data-testid="home-nav"]')?.getAttribute("href")).toBe("/");
+    expect(app.rootEl.querySelector('[data-testid="tasks-link"]')?.getAttribute("href")).toBe("/projects/42/tasks");
+    await app.unmount();
+  });
+
+  test("X-Arc-Clear-Cache invalidates in-flight queries, refreshes mounted useQuery without self-loop, and SWR respects newer actions + evicts on error", async () => {
+    let queryCall = 0;
+    let selfClearCalls = 0;
+    let releaseStaleQuery!: () => void;
+    let releaseSWR!: () => void;
+    let pageCalls = 0;
+
+    function Page() {
+      const data = useLoaderData<{ v: string }>("page");
+      const q = useQuery<{ k: string }, string>("me", { k: "1" }, { staleTime: 60_000 });
+      const selfClear = useQuery<undefined, string>("whoami", undefined, { staleTime: 60_000 });
+      const actLogout = useAction<Record<string, never>, { ok: boolean }>("logout");
+      const actSave = useAction<Record<string, never>, { ok: boolean }>("save");
+      return (
+        <div>
+          <span data-testid="loader">{data.v}</span>
+          <span data-testid="me">{q.data ?? "empty"}</span>
+          <span data-testid="self">{selfClear.data ?? "empty"}</span>
+          <Link data-testid="go-b" to="/b">B</Link>
+          <Link data-testid="go-a" to="/a">A</Link>
+          <button data-testid="logout" onClick={() => void actLogout.submit({}, { revalidate: false })}>Logout</button>
+          <button data-testid="save" onClick={() => void actSave.submit({})}>Save</button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/_arc/query/me")) {
+        queryCall++;
+        if (queryCall === 1) {
+          await new Promise<void>((r) => (releaseStaleQuery = r));
+          return new Response(JSON.stringify({ ok: true, data: "alice" }), {
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, data: "guest" }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("/_arc/query/whoami")) {
+        selfClearCalls++;
+        return new Response(JSON.stringify({ ok: true, data: `fresh-${selfClearCalls}` }), {
+          headers: { "Content-Type": "application/json", "X-Arc-Clear-Cache": "1" },
+        });
+      }
+      if (url === "/_arc/action/logout") {
+        return new Response(JSON.stringify({ kind: "action", ok: true, data: { ok: true } }) + "\n", {
+          headers: { "Content-Type": "application/x-ndjson", "X-Arc-Clear-Cache": "1" },
+        });
+      }
+      if (url === "/_arc/action/save") {
+        return ndjson(
+          { kind: "action", ok: true, data: { ok: true } },
+          { kind: "init", url: "/b", chain: ["page"], matches: [{ id: "page", data: { v: "saved-by-action" } }] }
+        );
+      }
+      if (url === "/b") {
+        pageCalls++;
+        if (pageCalls === 1) {
+          return ndjson({ kind: "init", url: "/b", chain: ["page"], matches: [{ id: "page", data: { v: "b-v1" } }] });
+        }
+        await new Promise<void>((r) => (releaseSWR = r));
+        return ndjson({ kind: "init", url: "/b", chain: ["page"], matches: [{ id: "page", data: { v: "stale-swr" } }] });
+      }
+      return ndjson({ kind: "init", url: "/a", chain: ["page"], matches: [{ id: "page", data: { v: "a-v1" } }] });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        staleTime={20}
+        gcTime={60_000}
+        routes={defineRoutes({ page: Page })}
+        initialPayload={{ url: "/a", chain: ["page"], matches: [{ id: "page", data: { v: "a-v0" } }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+    await flush();
+    // whoami returned X-Arc-Clear-Cache: 1 itself -> MUST apply its fresh data without self-refetch looping!
+    expect(selfClearCalls).toBe(1);
+    expect(app.text("self")).toBe("fresh-1");
+
+    // While query "me" #1 is still in-flight (or after logout), logout triggers X-Arc-Clear-Cache: 1:
+    // mounted useQuery("me") aborts/refreshes to "guest", and stale query #1 resolving later cannot overwrite cache!
+    await app.click("logout");
+    releaseStaleQuery();
+    await flush();
+    expect(app.text("me")).toBe("guest");
+
+    // SWR race test: visit /b (cached as b-v1), return to /a, wait past staleTime (20ms),
+    // return to /b -> renders b-v1 immediately and launches slow background SWR.
+    await app.click("go-b");
+    await flush();
+    expect(app.text("loader")).toBe("b-v1");
+    await app.click("go-a");
+    await flush();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    await app.click("go-b");
+    await flush();
+    expect(app.text("loader")).toBe("b-v1");
+
+    // User submits action BEFORE slow background SWR resolves -> action commits "saved-by-action".
+    await app.click("save");
+    await flush();
+    expect(app.text("loader")).toBe("saved-by-action");
+
+    // Now release older background SWR -> MUST NOT overwrite "saved-by-action"!
+    releaseSWR();
+    await flush();
+    expect(app.text("loader")).toBe("saved-by-action");
+
+    await app.unmount();
+  });
+
+  test("partial reload preserves active child routeError; multi-blocker + redirect bypass + auto-reset; chained setSearchParams; native #hash popstate; buildHref hardening", async () => {
+    expect(buildHref("/{path...}", { path: "/evil.com" })).toBe("/evil.com");
+    expect(() => buildHref("/projects/{id}", { id: "" })).toThrow();
+
+    const scrolls: Array<[number, number]> = [];
+    const origScrollTo = window.scrollTo;
+    window.scrollTo = ((x: number, y: number) => {
+      scrolls.push([x, y]);
+    }) as typeof window.scrollTo;
+
+    function Root() {
+      const data = useLoaderData<{ n: number }>("root");
+      const nav = useNavigation();
+      const [sp, setSP] = useSearchParams();
+      const [dirtyA, setDirtyA] = useState(true);
+      const [dirtyB, setDirtyB] = useState(true);
+      const b1 = useBlocker(dirtyA, { blockUnload: false });
+      const b2 = useBlocker(dirtyB, { blockUnload: false });
+      return (
+        <div>
+          <span data-testid="root-n">{data.n}</span>
+          <span data-testid="url">{nav.url}</span>
+          <span data-testid="sp">{sp.toString()}</span>
+          <span data-testid="b1">{b1.state}</span>
+          <span data-testid="b2">{b2.state}</span>
+          <button data-testid="reval-root" onClick={() => void nav.revalidate({ only: ["root"] })}>RevalRoot</button>
+          <button
+            data-testid="chain-sp"
+            onClick={() => {
+              setSP((p) => {
+                p.set("a", "1");
+                return p;
+              }, { shallow: true });
+              setSP((p) => {
+                p.set("b", "2");
+                return p;
+              }, { shallow: true });
+            }}
+          >
+            ChainSP
+          </button>
+          <button data-testid="clean-a" onClick={() => setDirtyA(false)}>CleanA</button>
+          <button data-testid="clean-b" onClick={() => setDirtyB(false)}>CleanB</button>
+          <button data-testid="p1" onClick={() => b1.proceed()}>P1</button>
+          <button data-testid="p2" onClick={() => b2.proceed()}>P2</button>
+          <Link data-testid="go-redir" to="/go-redir">GoRedir</Link>
+          <Link data-testid="go-hash-noscroll" to="/final#sec" scroll={false}>HashNoScroll</Link>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      if (hdrs["X-Arc-Only"] === "root") {
+        return ndjson({
+          kind: "init",
+          url: "/err",
+          chain: ["root", "child"],
+          matches: [{ id: "root", data: { n: 2 } }],
+        });
+      }
+      if (url === "/go-redir") {
+        return ndjson({ kind: "redirect", location: "/final" });
+      }
+      return ndjson({
+        kind: "init",
+        url,
+        chain: ["root", "child"],
+        matches: [{ id: "root", data: { n: 3 } }, { id: "child", data: {} }],
+      });
+    }) as typeof fetch;
+
+    try {
+      window.history.replaceState(null, "", "/err");
+      const app = await mount(
+        <ArcProvider
+          routes={defineRoutes({
+            root: Root,
+            child: {
+              component: () => <span data-testid="child">ok</span>,
+              error: ({ error }) => <span data-testid="child-err">{error.message}</span>,
+            },
+          })}
+          initialPayload={{
+            url: "/err",
+            chain: ["root", "child"],
+            matches: [{ id: "root", data: { n: 1 } }],
+            error: { status: 404, message: "missing child", route: "child" },
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+
+      // 1. Partial reload of "root" MUST preserve active child routeError.
+      expect(app.text("child-err")).toBe("missing child");
+      await app.click("reval-root");
+      await flush();
+      expect(app.text("root-n")).toBe("2");
+      expect(app.text("child-err")).toBe("missing child");
+
+      // 2. Native same-page #section popstate with null state MUST NOT yank scroll to saved "initial".
+      const scrollsBeforeHash = scrolls.length;
+      window.history.replaceState(null, "", "/err#section");
+      await act(async () => {
+        window.dispatchEvent(new Event("popstate"));
+      });
+      await flush();
+      expect(scrolls.length).toBe(scrollsBeforeHash);
+
+      // 3. Multi-blocker: b1 blocks first -> cleanA auto-resets b1; re-enable test via p1 -> b2 -> redirect!
+      await app.click("go-redir");
+      expect(app.text("b1")).toBe("blocked");
+      expect(app.text("b2")).toBe("unblocked");
+      await app.click("p1");
+      // First blocker proceeded -> second blocker MUST still block!
+      expect(app.text("b1")).toBe("unblocked");
+      expect(app.text("b2")).toBe("blocked");
+      await app.click("p2");
+      await flush();
+      // Server redirected /go-redir -> /final -> MUST NOT re-block!
+      expect(app.text("url")).toBe("/final");
+      expect(app.text("b1")).toBe("unblocked");
+      expect(app.text("b2")).toBe("unblocked");
+
+      // Auto-reset: trigger b1 again then clear dirtyA -> b1 resets to unblocked automatically.
+      await app.click("go-redir");
+      expect(app.text("b1")).toBe("blocked");
+      await app.click("clean-a");
+      expect(app.text("b1")).toBe("unblocked");
+      await app.click("clean-b");
+
+      // 4. Rapid chained shallow setSearchParams preserves both keys.
+      await app.click("chain-sp");
+      await flush();
+      expect(app.text("sp")).toBe("a=1&b=2");
+
+      // 5. scroll={false} is honored even when target has #sec.
+      const beforeHashNoScroll = scrolls.length;
+      await app.click("go-hash-noscroll");
+      await flush();
+      expect(scrolls.length).toBe(beforeHashNoScroll);
+
+      await app.unmount();
+    } finally {
+      window.scrollTo = origScrollTo;
+    }
+  });
+});

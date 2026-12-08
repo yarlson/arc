@@ -313,10 +313,11 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		if node.IsLayout {
 			key := layoutInstanceKey(r, chain, i)
 			layoutKeys[node.ID] = key
-			skipped[i] = shouldSkipLayout(node, key, loaded)
 		}
-		if len(only) > 0 && !only[node.ID] {
-			skipped[i] = true
+		if len(only) > 0 {
+			skipped[i] = !only[node.ID]
+		} else if node.IsLayout {
+			skipped[i] = shouldSkipLayout(node, layoutKeys[node.ID], loaded)
 		}
 		if skipped[i] {
 			if node.cache != nil {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -327,6 +328,9 @@ func (a *App) writeActionResponse(w http.ResponseWriter, r *http.Request, resp *
 	revalReq.Body = http.NoBody
 	revalReq.ContentLength = 0
 	resp.applyCookiesToRequest(revalReq)
+	if redirectTo != "" {
+		revalReq.Header.Del("X-Arc-Only")
+	}
 
 	_, pattern := a.pageMux.Handler(revalReq)
 	if pattern == "" {
@@ -468,32 +472,114 @@ func decodeValues(values url.Values, dst any, allowFileFields bool) error {
 	if elem.Kind() != reflect.Struct {
 		return nil
 	}
+	return decodeStructValues(values, elem, allowFileFields, make(map[string]bool), make(map[reflect.Type]bool))
+}
+
+func isEmbeddedDecodeStruct(f reflect.StructField) bool {
+	if !f.Anonymous || f.Tag.Get("json") != "" {
+		return false
+	}
+	ft := f.Type
+	if ft.Kind() == reflect.Pointer {
+		ft = ft.Elem()
+	}
+	return ft.Kind() == reflect.Struct &&
+		ft != timeReflectType &&
+		ft != fileHeaderPtrType.Elem() &&
+		!reflect.PointerTo(ft).Implements(textUnmarshalerIface)
+}
+
+func structHasMatchingKey(values url.Values, t reflect.Type, claimed map[string]bool, seen map[reflect.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	defer delete(seen, t)
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		if isEmbeddedDecodeStruct(f) {
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if structHasMatchingKey(values, ft, claimed, seen) {
+				return true
+			}
+			continue
+		}
+		key := jsonFieldName(f)
+		if key != "-" && !claimed[key] && values.Has(key) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeStructValues(values url.Values, elem reflect.Value, allowFileFields bool, claimed map[string]bool, seenTypes map[reflect.Type]bool) error {
 	t := elem.Type()
+	var embedded []int
 	for i := range t.NumField() {
 		field := t.Field(i)
 		if !field.IsExported() {
 			continue
 		}
-		if field.Type == fileHeaderPtrType || field.Type == fileHeaderSliceType {
-			if allowFileFields {
-				continue
-			}
-			key := jsonFieldName(field)
-			if key != "-" && values.Has(key) {
-				return badInputError{err: fmt.Errorf("field %s: file upload not supported in query parameters", key)}
-			}
+		if isEmbeddedDecodeStruct(field) {
+			embedded = append(embedded, i)
 			continue
 		}
 		key := jsonFieldName(field)
 		if key == "-" {
 			continue
 		}
+		if claimed[key] {
+			continue
+		}
+		claimed[key] = true
+		if field.Type == fileHeaderPtrType || field.Type == fileHeaderSliceType {
+			if allowFileFields {
+				continue
+			}
+			if values.Has(key) {
+				return badInputError{err: fmt.Errorf("field %s: file upload not supported in query parameters", key)}
+			}
+			continue
+		}
 		if !values.Has(key) {
 			continue
 		}
-		fv := elem.Field(i)
-		if err := assignFormField(fv, values[key]); err != nil {
+		if err := assignFormField(elem.Field(i), values[key]); err != nil {
 			return badInputError{err: fmt.Errorf("field %s: %w", key, err)}
+		}
+	}
+	for _, idx := range embedded {
+		field := t.Field(idx)
+		fv := elem.Field(idx)
+		ft := field.Type
+		isPtr := ft.Kind() == reflect.Pointer
+		if isPtr {
+			ft = ft.Elem()
+		}
+		if seenTypes[ft] {
+			continue
+		}
+		if isPtr && fv.IsNil() {
+			if !structHasMatchingKey(values, ft, claimed, make(map[reflect.Type]bool)) {
+				continue
+			}
+			fv.Set(reflect.New(ft))
+		}
+		target := fv
+		if isPtr {
+			target = fv.Elem()
+		}
+		seenTypes[ft] = true
+		err := decodeStructValues(values, target, allowFileFields, claimed, seenTypes)
+		delete(seenTypes, ft)
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -615,6 +701,9 @@ func assignFormScalar(fv reflect.Value, raw string) error {
 		n, err := strconv.ParseFloat(raw, fv.Type().Bits())
 		if err != nil {
 			return err
+		}
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return fmt.Errorf("non-finite float value %q", raw)
 		}
 		fv.SetFloat(n)
 	default:

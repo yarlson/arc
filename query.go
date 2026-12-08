@@ -184,31 +184,41 @@ func (a *App) executeQuery(w http.ResponseWriter, r *http.Request, q registeredQ
 			_ = json.NewEncoder(w).Encode(payload)
 			return
 		}
-		f := describeFailure(err)
-		f.Query = q.name
-		f.Source = q.source
-		a.logFailureDetails("arc: query failed", r, f)
-		payload := map[string]any{
-			"ok":    false,
-			"error": "query failed",
-		}
-		if a.devMode() {
-			payload["error"] = f.Message
-			payload["dev"] = withSnippet(f)
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(payload)
+		a.writeQueryInternalError(w, r, q, err)
+		return
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"ok":   true,
+		"data": out,
+	})
+	if err != nil {
+		a.writeQueryInternalError(w, r, q, err)
 		return
 	}
 
 	resp.applyQuery(w.Header())
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":   true,
-		"data": out,
-	})
+	_, _ = w.Write(body)
+}
+
+func (a *App) writeQueryInternalError(w http.ResponseWriter, r *http.Request, q registeredQuery, err error) {
+	f := describeFailure(err)
+	f.Query = q.name
+	f.Source = q.source
+	a.logFailureDetails("arc: query failed", r, f)
+	payload := map[string]any{
+		"ok":    false,
+		"error": "query failed",
+	}
+	if a.devMode() {
+		payload["error"] = f.Message
+		payload["dev"] = withSnippet(f)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func invokeQuery(q registeredQuery, resp *Responder, r *http.Request) (out any, err error) {

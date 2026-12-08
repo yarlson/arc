@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -321,7 +322,8 @@ type InternalNavigateOptions = NavigateOptions & {
   fromPopState?: boolean;
   revalidate?: boolean;
   only?: string[];
-  bypassBlocker?: boolean;
+  background?: boolean;
+  bypassBlocker?: "all" | Set<BlockerEntry>;
 };
 
 type ScrollAction =
@@ -361,6 +363,7 @@ interface PrefetchEntry {
   done: Promise<void>;
   abort: AbortController;
   attached: boolean;
+  clearedCache?: boolean;
   callbacks?: PrefetchCallbacks;
 }
 
@@ -420,15 +423,19 @@ export function buildHref(
       const rawName = seg.slice(1, -1);
       const isWildcard = rawName.endsWith("...");
       const name = isWildcard ? rawName.slice(0, -3) : rawName;
-      if (!params || !Object.hasOwn(params, name) || params[name] === undefined) {
+      if (!params || !Object.hasOwn(params, name) || params[name] == null) {
         throw new Error(`buildHref: missing route param "${name}" for pattern "${pattern}"`);
       }
       const value = String(params[name]);
       if (isWildcard) {
-        return value
+        const clean = value.replace(/^\/+/, "");
+        return clean
           .split("/")
           .map((part) => encodeURIComponent(part))
           .join("/");
+      }
+      if (value === "") {
+        throw new Error(`buildHref: empty route param "${name}" for pattern "${pattern}"`);
       }
       return encodeURIComponent(value);
     }
@@ -449,20 +456,6 @@ function isPathActive(currentPath: string, targetPath: string, end: boolean): bo
   const tgt = norm(targetPath);
   if (end || tgt === "/") return cur === tgt;
   return cur === tgt || cur.startsWith(`${tgt}/`);
-}
-
-function commitWithTransition(fn: () => void, useViewTransition?: boolean): void {
-  const doc =
-    typeof document !== "undefined"
-      ? (document as Document & { startViewTransition?: (cb: () => void) => unknown })
-      : null;
-  if (useViewTransition && doc && typeof doc.startViewTransition === "function") {
-    doc.startViewTransition(() => {
-      startTransition(fn);
-    });
-    return;
-  }
-  startTransition(fn);
 }
 
 function encodeQueryParams(input: unknown): string {
@@ -521,13 +514,15 @@ interface RouterContextValue {
   state: RouterState;
   delayedPending: boolean;
   depth: number;
-  navigate: (to: string, opts?: InternalNavigateOptions) => Promise<void>;
+  navigate: (to: string, opts?: InternalNavigateOptions) => Promise<boolean>;
   prefetch: (to: string) => void;
-  revalidate: (opts?: RevalidateOptions) => Promise<void>;
+  revalidate: (opts?: RevalidateOptions & { background?: boolean }) => Promise<boolean>;
   resolveHref: (
     route: string,
     opts?: { params?: Record<string, string | number>; search?: SearchInput; hash?: string }
   ) => string;
+  getCurrentLocation: () => { url: string; hash: string };
+  isNavigating: () => boolean;
   registerBlocker: (entry: BlockerEntry) => () => void;
   registerSnapshot: (key: string, handler: SnapshotHandler) => () => void;
   submitAction: <Out = unknown>(
@@ -541,6 +536,8 @@ interface RouterContextValue {
     opts?: { signal?: AbortSignal; staleTime?: number; force?: boolean }
   ) => Promise<InternalQueryResult<Out>>;
   getCachedQuery: <Out = unknown>(name: string, input: unknown, staleTime: number) => { hit: true; data: Out } | { hit: false };
+  peekCachedQuery: <Out = unknown>(name: string, input: unknown, staleTime: number) => { hit: true; data: Out } | { hit: false };
+  subscribeClearCache: (listener: (source?: AbortSignal) => void) => () => void;
   subscribePendingActions: (listener: () => void) => () => void;
   getPendingActions: () => PendingAction[];
   setError: (error: ArcError | null) => void;
@@ -1025,6 +1022,8 @@ export function ArcProvider({
   const earlyFramesRef = useRef<{ frame: DeferFrame; at: number }[]>([]);
   const mountedAtRef = useRef(0);
 
+  const initialDeferFailedRef = useRef(false);
+
   const [state, setState] = useState<RouterState>(() => {
     const init = initialPayload ?? window.__ARC_INIT__ ?? { url: "/", chain: [], matches: [] };
     const store = initStoreRef.current!;
@@ -1032,6 +1031,7 @@ export function ArcProvider({
     let deferErr: ArcError | null = null;
     for (const f of buffered) {
       store.push(f);
+      if (!f.ok) initialDeferFailedRef.current = true;
       if (init.dev) earlyFramesRef.current.push({ frame: f, at: performance.now() });
       deferErr = deferErr ?? deferError(f);
     }
@@ -1049,6 +1049,7 @@ export function ArcProvider({
   const navSeqRef = useRef(0);
   const updateSeqRef = useRef(0);
   const appliedUpdateSeqRef = useRef(0);
+  const scopedUpdateSeqRef = useRef<Map<string, number>>(new Map());
 
   const pendingActionsRef = useRef<PendingAction[]>([]);
   const pendingActionIDRef = useRef(1);
@@ -1079,17 +1080,16 @@ export function ArcProvider({
   }, []);
 
   const pushDefer = useCallback(
-    (store: DeferStore, req: DevTrace | null, frame: DeferFrame) => {
-      if (frame.kind === "defer" || !frame.ok) {
-        if (!frame.ok) {
-          routeCacheRef.current.delete(stateRef.current.url);
-        }
+    (store: DeferStore, req: DevTrace | null, frame: DeferFrame, ownerUrl?: string) => {
+      const targetUrl = ownerUrl ?? stateRef.current.url;
+      if (!frame.ok) {
+        routeCacheRef.current.delete(targetUrl);
       }
       const deliver = (f: DeferFrame) => {
         store.push(f);
         req?.defer(f);
         if (!f.ok) {
-          routeCacheRef.current.delete(stateRef.current.url);
+          routeCacheRef.current.delete(targetUrl);
         }
         const error = deferError(f);
         if (error) setError(error);
@@ -1139,6 +1139,13 @@ export function ArcProvider({
     };
   }, []);
 
+  const getCurrentLocation = useCallback(
+    () => ({ url: stateRef.current.url, hash: stateRef.current.hash }),
+    []
+  );
+  const isNavigating = useCallback(() => stateRef.current.navigating, []);
+
+  const sessionIDRef = useRef(Math.random().toString(36).slice(2, 8));
   const currentHistoryKeyRef = useRef<string>(
     (typeof window !== "undefined" &&
       (window.history?.state as { __arcKey?: string } | null)?.__arcKey) ||
@@ -1149,6 +1156,54 @@ export function ArcProvider({
   const scrollPositionsRef = useRef(new Map<string, { x: number; y: number }>());
   const snapshotsRef = useRef(new Map<string, Record<string, unknown>>());
   const pendingScrollActionRef = useRef<ScrollAction>({ kind: "none" });
+  const viewTransitionResolveRef = useRef<(() => void) | null>(null);
+
+  const commitUpdate = useCallback((fn: () => void, useViewTransition?: boolean) => {
+    const doc =
+      typeof document !== "undefined"
+        ? (document as Document & {
+            startViewTransition?: (cb: () => void | Promise<void>) => unknown;
+          })
+        : null;
+    if (useViewTransition && doc && typeof doc.startViewTransition === "function") {
+      doc.startViewTransition(
+        () =>
+          new Promise<void>((resolve) => {
+            viewTransitionResolveRef.current?.();
+            viewTransitionResolveRef.current = resolve;
+            startTransition(fn);
+          })
+      );
+      return;
+    }
+    startTransition(fn);
+  }, []);
+
+  useLayoutEffect(() => {
+    const resolve = viewTransitionResolveRef.current;
+    if (resolve) {
+      viewTransitionResolveRef.current = null;
+      resolve();
+    }
+  }, [state.revision]);
+
+  useEffect(() => {
+    return () => {
+      viewTransitionResolveRef.current?.();
+      viewTransitionResolveRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.history || !("scrollRestoration" in window.history)) {
+      return;
+    }
+    const prev = window.history.scrollRestoration;
+    window.history.scrollRestoration = "manual";
+    return () => {
+      window.history.scrollRestoration = prev;
+    };
+  }, []);
 
   const saveCurrentEntryState = useCallback(() => {
     const key = currentHistoryKeyRef.current;
@@ -1198,7 +1253,7 @@ export function ArcProvider({
       }
       if (history === "push") {
         saveCurrentEntryState();
-        const nextKey = `arc:${++historyKeySeqRef.current}`;
+        const nextKey = `arc:${sessionIDRef.current}:${++historyKeySeqRef.current}`;
         currentHistoryKeyRef.current = nextKey;
         const userObj =
           opts?.state && typeof opts.state === "object" && !Array.isArray(opts.state)
@@ -1212,10 +1267,10 @@ export function ArcProvider({
           nextState.__arcShallowBase = shallowBaseRef.current;
         }
         window.history.pushState(nextState, "", url + hash);
-        if (hash) {
-          pendingScrollActionRef.current = { kind: "hash", hash };
-        } else if (opts?.scroll === false) {
+        if (opts?.scroll === false) {
           pendingScrollActionRef.current = { kind: "none" };
+        } else if (hash) {
+          pendingScrollActionRef.current = { kind: "hash", hash };
         } else {
           pendingScrollActionRef.current = { kind: "top" };
         }
@@ -1239,8 +1294,12 @@ export function ArcProvider({
         nextState = merged;
       }
       window.history.replaceState(nextState, "", url + hash);
-      if (hash) {
+      if (opts?.scroll === false) {
+        pendingScrollActionRef.current = { kind: "none" };
+      } else if (hash) {
         pendingScrollActionRef.current = { kind: "hash", hash };
+      } else {
+        pendingScrollActionRef.current = { kind: "none" };
       }
     },
     [saveCurrentEntryState]
@@ -1340,11 +1399,12 @@ export function ArcProvider({
   useEffect(() => {
     mountedAtRef.current = performance.now();
     const store = initStoreRef.current!;
+    const initialUrl = stateRef.current.url;
     const pushInitial = (frame: DeferFrame) => {
       if (stateRef.current.dev && !documentTraceRef.current) {
         earlyFramesRef.current.push({ frame, at: performance.now() });
       }
-      pushDefer(store, documentTraceRef.current, frame);
+      pushDefer(store, documentTraceRef.current, frame, initialUrl);
     };
     // Drain any frames buffered between initial render and effect commit.
     const lateBuffered = window.__ARC_DEFER__?.splice(0) ?? [];
@@ -1363,11 +1423,20 @@ export function ArcProvider({
   const prefetchCacheRef = useRef<Map<string, PrefetchEntry>>(new Map());
   const routeCacheRef = useRef<Map<string, RouteCacheEntry>>(new Map());
   const queryCacheRef = useRef<Map<string, QueryCacheEntry>>(new Map());
+  const cacheEpochRef = useRef(0);
+  const clearCacheListenersRef = useRef(new Set<(source?: AbortSignal) => void>());
   const seededInitialCacheRef = useRef(false);
+
+  const subscribeClearCache = useCallback((listener: (source?: AbortSignal) => void) => {
+    clearCacheListenersRef.current.add(listener);
+    return () => {
+      clearCacheListenersRef.current.delete(listener);
+    };
+  }, []);
 
   if (!seededInitialCacheRef.current) {
     seededInitialCacheRef.current = true;
-    if (staleTime > 0 && !state.routeError && state.chain.length > 0) {
+    if (staleTime > 0 && !state.routeError && !initialDeferFailedRef.current && state.chain.length > 0) {
       routeCacheRef.current.set(state.url, {
         url: state.url,
         chain: state.chain,
@@ -1387,17 +1456,21 @@ export function ArcProvider({
     prefetchCacheRef.current.clear();
   }, []);
 
-  const clearAllClientState = useCallback(() => {
+  const clearAllClientState = useCallback((source?: AbortSignal) => {
+    cacheEpochRef.current++;
     clearPrefetchCache();
     routeCacheRef.current.clear();
     queryCacheRef.current.clear();
     snapshotsRef.current.clear();
+    for (const listener of clearCacheListenersRef.current) {
+      listener(source);
+    }
   }, [clearPrefetchCache]);
 
   const checkClearCache = useCallback(
-    (res: Response): boolean => {
+    (res: Response, source?: AbortSignal): boolean => {
       if (res.headers.get("x-arc-clear-cache") === "1") {
-        clearAllClientState();
+        clearAllClientState(source);
         return true;
       }
       return false;
@@ -1434,7 +1507,7 @@ export function ArcProvider({
       appliedHeadRef.current = nextHead;
       shallowBaseRef.current = entry.url;
       commitHistory(history, entry.url, hash, opts);
-      commitWithTransition(() => {
+      commitUpdate(() => {
         setState((prev) => ({
           url: entry.url,
           hash,
@@ -1453,7 +1526,7 @@ export function ArcProvider({
         }));
       }, opts?.viewTransition);
     },
-    [commitHistory]
+    [commitHistory, commitUpdate]
   );
 
   const snapshotFromInit = useCallback((frame: InitPayload, store: DeferStore): RouteCacheEntry => {
@@ -1526,7 +1599,7 @@ export function ArcProvider({
       }
       shallowBaseRef.current = frame.url;
       commitHistory(history, frame.url, hash, opts);
-      commitWithTransition(() => {
+      commitUpdate(() => {
         setState((prev) => {
           const active = new Set(frame.chain);
           const nextData: Record<string, unknown> = {};
@@ -1541,8 +1614,23 @@ export function ArcProvider({
             }
           }
           const nextLayoutKeys = { ...(frame.layoutKeys ?? {}) };
-          if (errIdx !== -1) {
-            for (let i = errIdx; i < frame.chain.length; i++) {
+          // Preserve an active routeError during partial reloads that did not reload the failed route.
+          let preservedRouteError = activeRouteError;
+          let preservedError = routeError;
+          if (
+            !activeRouteError &&
+            !routeError &&
+            frame.url === prev.url &&
+            prev.routeError?.route &&
+            frame.chain.includes(prev.routeError.route) &&
+            !reloaded.has(prev.routeError.route)
+          ) {
+            preservedRouteError = prev.routeError;
+            preservedError = prev.error;
+          }
+          const effErrIdx = preservedRouteError?.route ? frame.chain.indexOf(preservedRouteError.route) : -1;
+          if (effErrIdx !== -1) {
+            for (let i = effErrIdx; i < frame.chain.length; i++) {
               delete nextData[frame.chain[i]];
               delete nextLayoutKeys[frame.chain[i]];
             }
@@ -1556,8 +1644,8 @@ export function ArcProvider({
             layoutKeys: nextLayoutKeys,
             navigating: false,
             pendingUrl: null,
-            error: routeError,
-            routeError: activeRouteError,
+            error: preservedError,
+            routeError: preservedRouteError,
             buildError: prev.buildError,
             dev: frame.dev ?? prev.dev,
             headByID: mergeHeads(prev.headByID),
@@ -1566,7 +1654,7 @@ export function ArcProvider({
         });
       }, opts?.viewTransition);
     },
-    [commitHistory]
+    [commitHistory, commitUpdate]
   );
 
   const prefetch = useCallback(
@@ -1630,6 +1718,7 @@ export function ArcProvider({
           const res = await fetchFn(path, { headers, signal: controller.signal });
           if (controller.signal.aborted) return;
           if (checkClearCache(res)) {
+            entry.clearedCache = true;
             deleteIfCurrent();
           }
           req?.update({ status: res.status });
@@ -1706,13 +1795,16 @@ export function ArcProvider({
   );
 
   const navigate = useCallback(
-    async (to: string, opts?: InternalNavigateOptions): Promise<void> => {
+    async (to: string, opts?: InternalNavigateOptions): Promise<boolean> => {
       const isReval = Boolean(opts?.revalidate);
-      if (!isReval && !opts?.fromPopState && !opts?.bypassBlocker) {
+      const isBgReval = isReval && Boolean(opts?.background);
+      if (!isReval && !opts?.fromPopState && opts?.bypassBlocker !== "all") {
+        const approved = opts?.bypassBlocker instanceof Set ? opts.bypassBlocker : null;
         for (const blocker of blockersRef.current) {
+          if (approved?.has(blocker)) continue;
           if (blocker.shouldBlock({ currentUrl: stateRef.current.url, nextUrl: to })) {
             blocker.onBlock(to, opts);
-            return;
+            return false;
           }
         }
       }
@@ -1733,8 +1825,10 @@ export function ArcProvider({
         navAbortRef.current?.abort();
         navSeqRef.current++;
         appliedUpdateSeqRef.current = 0;
+        scopedUpdateSeqRef.current.clear();
         commitHistory(history, path, hash, { ...commitOpts, shallow: true });
-        commitWithTransition(() => {
+        stateRef.current = { ...stateRef.current, url: path, hash };
+        commitUpdate(() => {
           setState((prev) => ({
             ...prev,
             url: path,
@@ -1744,40 +1838,69 @@ export function ArcProvider({
             revision: prev.revision + 1,
           }));
         }, opts.viewTransition);
-        return;
+        return true;
       }
 
-      navAbortRef.current?.abort();
+      if (!isBgReval) {
+        navAbortRef.current?.abort();
+      }
       let myNavSeq = navSeqRef.current;
       let myUpdateSeq = 0;
+      const scopedOnly = isBgReval && opts?.only && opts.only.length > 0 ? opts.only : null;
       if (isReval) {
         myUpdateSeq = ++updateSeqRef.current;
       } else {
         myNavSeq = ++navSeqRef.current;
         appliedUpdateSeqRef.current = 0;
+        scopedUpdateSeqRef.current.clear();
       }
       let appliedReval = false;
       const controller = new AbortController();
-      navAbortRef.current = controller;
+      if (!isBgReval) {
+        navAbortRef.current = controller;
+      }
 
-      const canApply = () =>
-        !controller.signal.aborted &&
-        (!isReval || (myNavSeq === navSeqRef.current && myUpdateSeq >= appliedUpdateSeqRef.current));
+      const canApply = () => {
+        if (controller.signal.aborted) return false;
+        if (!isReval) return true;
+        if (myNavSeq !== navSeqRef.current || myUpdateSeq < appliedUpdateSeqRef.current) {
+          return false;
+        }
+        if (scopedOnly) {
+          for (const id of scopedOnly) {
+            if (myUpdateSeq < (scopedUpdateSeqRef.current.get(id) ?? 0)) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+      const recordRevalSeq = () => {
+        if (scopedOnly) {
+          for (const id of scopedOnly) {
+            scopedUpdateSeqRef.current.set(id, myUpdateSeq);
+          }
+        } else {
+          appliedUpdateSeqRef.current = myUpdateSeq;
+        }
+      };
       const markCommitted = () => {
         if (isReval) {
-          appliedUpdateSeqRef.current = myUpdateSeq;
+          recordRevalSeq();
           appliedReval = true;
         } else {
           // Advance navSeq on commit as well so an action submitted on the old
           // page while this navigation was in flight cannot overwrite it.
           navSeqRef.current++;
           appliedUpdateSeqRef.current = 0;
+          scopedUpdateSeqRef.current.clear();
         }
       };
 
       // Check client SWR route cache (opt-in via staleTime > 0).
       let backgroundSWR = false;
       let swrNavSeq = 0;
+      let swrUpdateSeq = 0;
       if (!isReval && staleTime > 0) {
         const cachedRoute = routeCacheRef.current.get(path);
         if (cachedRoute) {
@@ -1789,18 +1912,19 @@ export function ArcProvider({
             routeCacheRef.current.set(path, cachedRoute);
             markCommitted();
             applyCachedRoute(cachedRoute, history, hash, commitOpts);
-            return;
+            return true;
           } else {
             // Stale-while-revalidate: render cached route immediately, then refresh in background.
             markCommitted();
             swrNavSeq = navSeqRef.current;
+            swrUpdateSeq = ++updateSeqRef.current;
             applyCachedRoute(cachedRoute, history, hash, commitOpts);
             backgroundSWR = true;
           }
         }
       }
 
-      if (!backgroundSWR) {
+      if (!backgroundSWR && !isBgReval) {
         setState((prev) => ({
           ...prev,
           navigating: true,
@@ -1819,6 +1943,8 @@ export function ArcProvider({
         headers["X-Arc-Only"] = opts.only.join(",");
       }
 
+      const startEpoch = cacheEpochRef.current;
+
       // Check bounded prefetch cache (supports both completed and in-flight prefetches).
       if (!isReval && !backgroundSWR) {
         const cached = prefetchCacheRef.current.get(path);
@@ -1833,8 +1959,7 @@ export function ArcProvider({
           controller.signal.addEventListener("abort", onAbort, { once: true });
           try {
             if (cached.redirect) {
-              void navigate(cached.redirect, { replace: true });
-              return;
+              return await navigate(cached.redirect, { replace: true, bypassBlocker: "all" });
             }
             if (cached.error) {
               if (cached.errorPayload) {
@@ -1848,11 +1973,11 @@ export function ArcProvider({
                 onRedirect: () => {},
                 onError: () => {},
                 onDefer: (f, s) => {
-                  if (!controller.signal.aborted) pushDefer(s, null, f);
+                  if (!controller.signal.aborted) pushDefer(s, null, f, path);
                 },
               };
               await cached.done;
-              return;
+              return false;
             }
             if (cached.init) {
               markCommitted();
@@ -1865,28 +1990,30 @@ export function ArcProvider({
                 onError: () => {},
                 onDefer: (f, s) => {
                   if (!f.ok) hadDeferErr = true;
-                  if (!controller.signal.aborted) pushDefer(s, null, f);
+                  if (!controller.signal.aborted) pushDefer(s, null, f, path);
                 },
               };
               await cached.done;
-              if (!controller.signal.aborted && !hadDeferErr) {
+              if (!controller.signal.aborted && !hadDeferErr && !cached.clearedCache && cacheEpochRef.current === startEpoch) {
                 saveRouteCacheEntry({ ...snap, fetchedAt: Date.now() });
               }
-              return;
+              return true;
             }
             // Still in flight: attach callbacks to stream without a second HTTP request.
             let pendingSnap: RouteCacheEntry | null = null;
             let hadDeferErr = false;
+            let attachedOK = false;
             cached.callbacks = {
               onInit: (init, s) => {
                 if (!controller.signal.aborted) {
                   markCommitted();
+                  attachedOK = true;
                   pendingSnap = snapshotFromInit(init, s);
                   applyInitFrame(init, s, history, hash, null, commitOpts);
                 }
               },
               onRedirect: (loc) => {
-                if (!controller.signal.aborted) void navigate(loc, { replace: true });
+                if (!controller.signal.aborted) void navigate(loc, { replace: true, bypassBlocker: "all" });
               },
               onError: (error, payload, s) => {
                 if (controller.signal.aborted) return;
@@ -1899,14 +2026,14 @@ export function ArcProvider({
               },
               onDefer: (f, s) => {
                 if (!f.ok) hadDeferErr = true;
-                if (!controller.signal.aborted) pushDefer(s, null, f);
+                if (!controller.signal.aborted) pushDefer(s, null, f, path);
               },
             };
             await cached.done;
-            if (pendingSnap && !controller.signal.aborted && !hadDeferErr) {
+            if (pendingSnap && !controller.signal.aborted && !hadDeferErr && !cached.clearedCache && cacheEpochRef.current === startEpoch) {
               saveRouteCacheEntry({ ...(pendingSnap as RouteCacheEntry), fetchedAt: Date.now() });
             }
-            return;
+            return attachedOK;
           } finally {
             controller.signal.removeEventListener("abort", onAbort);
           }
@@ -1914,7 +2041,11 @@ export function ArcProvider({
       }
 
       const canApplyCurrent = () =>
-        backgroundSWR ? !controller.signal.aborted && swrNavSeq === navSeqRef.current : canApply();
+        backgroundSWR
+          ? !controller.signal.aborted &&
+            swrNavSeq === navSeqRef.current &&
+            swrUpdateSeq >= appliedUpdateSeqRef.current
+          : canApply();
       const effectiveHistory: HistoryUpdate = backgroundSWR ? "none" : history;
 
       const req = trace(isReval || backgroundSWR ? "revalidate" : "navigation", to);
@@ -1926,45 +2057,52 @@ export function ArcProvider({
         const res = await fetchFn(path, { headers, signal: controller.signal });
         if (controller.signal.aborted) {
           markAborted();
-          return;
+          return false;
         }
         const clearedCache = checkClearCache(res);
         req?.update({ status: res.status });
         if (!isNDJSONResponse(res)) {
+          if (backgroundSWR) routeCacheRef.current.delete(path);
           const error = await responseError(res);
           req?.update({ end: performance.now(), error: error.message });
           if (canApplyCurrent()) {
-            if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
+            if (isReval) recordRevalSeq();
+            if (backgroundSWR) appliedUpdateSeqRef.current = swrUpdateSeq;
             setError(error);
           }
-          return;
+          return false;
         }
         const navStore = new DeferStore();
         let pendingSnap: RouteCacheEntry | null = null;
         let hadDeferErr = false;
         let hadRouteErr = false;
+        let appliedOK = false;
         await readNDJSON(res, (frame) => {
           if (controller.signal.aborted) {
             markAborted();
             return;
           }
           if (frame.kind === "redirect" && typeof frame.location === "string") {
+            if (backgroundSWR) routeCacheRef.current.delete(path);
             req?.update({ end: performance.now(), result: { redirect: frame.location } });
             if (canApplyCurrent()) {
-              void navigate(frame.location, { replace: true });
+              void navigate(frame.location, { replace: true, bypassBlocker: "all" });
             }
             return;
           }
           if (frame.kind === "error") {
             hadRouteErr = true;
+            if (backgroundSWR) routeCacheRef.current.delete(path);
             const error = frameError(frame, res.status);
             req?.update({ end: performance.now(), error: error.message });
             if (!canApplyCurrent()) return;
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
               if (!backgroundSWR) markCommitted();
+              else appliedUpdateSeqRef.current = swrUpdateSeq;
               applyInitFrame(frame as unknown as InitPayload, navStore, effectiveHistory, hash, error, backgroundSWR ? undefined : commitOpts);
             } else {
-              if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
+              if (isReval) recordRevalSeq();
+              if (backgroundSWR) appliedUpdateSeqRef.current = swrUpdateSeq;
               setError(error);
             }
             return;
@@ -1974,6 +2112,8 @@ export function ArcProvider({
             req?.update({ end: performance.now(), loaders: init.dev?.timingMs });
             if (!canApplyCurrent()) return;
             if (!backgroundSWR) markCommitted();
+            else appliedUpdateSeqRef.current = swrUpdateSeq;
+            appliedOK = true;
             pendingSnap = snapshotFromInit(init, navStore);
             applyInitFrame(init, navStore, effectiveHistory, hash, null, backgroundSWR ? undefined : commitOpts);
             return;
@@ -1982,40 +2122,73 @@ export function ArcProvider({
             const df = frame as unknown as DeferFrame;
             if (!df.ok) hadDeferErr = true;
             if ((!isReval && !backgroundSWR) || ((appliedReval || backgroundSWR) && canApplyCurrent())) {
-              pushDefer(navStore, req, df);
+              pushDefer(navStore, req, df, path);
             }
           }
         });
-        if (pendingSnap && !controller.signal.aborted && !hadDeferErr && !hadRouteErr && !clearedCache) {
+        if (
+          pendingSnap &&
+          !controller.signal.aborted &&
+          !hadDeferErr &&
+          !hadRouteErr &&
+          !clearedCache &&
+          cacheEpochRef.current === startEpoch
+        ) {
           saveRouteCacheEntry({ ...(pendingSnap as RouteCacheEntry), fetchedAt: Date.now() });
         }
+        return appliedOK && !hadRouteErr;
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === "AbortError") {
           markAborted();
-          return;
+          return false;
         }
+        if (backgroundSWR) routeCacheRef.current.delete(path);
         const message = err instanceof Error ? err.message : String(err);
         req?.update({ end: performance.now(), error: message });
         if (canApplyCurrent()) {
-          if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
+          if (isReval) recordRevalSeq();
+          if (backgroundSWR) appliedUpdateSeqRef.current = swrUpdateSeq;
           setError({ message });
         }
+        return false;
       }
     },
-    [applyCachedRoute, applyInitFrame, checkClearCache, commitHistory, fetchFn, gcTime, pushDefer, saveRouteCacheEntry, setError, snapshotFromInit, staleTime, trace]
+    [applyCachedRoute, applyInitFrame, checkClearCache, commitHistory, commitUpdate, fetchFn, gcTime, pushDefer, saveRouteCacheEntry, setError, snapshotFromInit, staleTime, trace]
   );
 
   const revalidate = useCallback(
-    (opts?: RevalidateOptions) => {
+    (opts?: RevalidateOptions & { background?: boolean }) => {
       clearPrefetchCache();
       if (opts?.only && opts.only.length > 0) {
-        routeCacheRef.current.delete(stateRef.current.url);
+        const onlySet = new Set(opts.only);
+        for (const [key, entry] of routeCacheRef.current) {
+          if (key === stateRef.current.url || entry.chain.some((id) => onlySet.has(id))) {
+            routeCacheRef.current.delete(key);
+          }
+        }
       } else {
+        cacheEpochRef.current++;
         routeCacheRef.current.clear();
       }
-      return navigate(stateRef.current.url, { revalidate: true, only: opts?.only });
+      return navigate(stateRef.current.url, {
+        revalidate: true,
+        only: opts?.only,
+        background: opts?.background,
+      });
     },
     [clearPrefetchCache, navigate]
+  );
+
+  const peekCachedQuery = useCallback(
+    <Out = unknown,>(name: string, input: unknown, queryStaleTime: number): { hit: true; data: Out } | { hit: false } => {
+      if (queryStaleTime <= 0) return { hit: false };
+      const qs = encodeQueryParams(input);
+      const cacheKey = qs ? `${name}?${qs}` : name;
+      const cached = queryCacheRef.current.get(cacheKey);
+      if (!cached || Date.now() - cached.fetchedAt >= queryStaleTime) return { hit: false };
+      return { hit: true, data: cached.data as Out };
+    },
+    []
   );
 
   const getCachedQuery = useCallback(
@@ -2052,6 +2225,7 @@ export function ArcProvider({
         }
       }
 
+      const startEpoch = cacheEpochRef.current;
       const url = `/_arc/query/${encodeURIComponent(name)}${qs ? `?${qs}` : ""}`;
       const req = trace("query", qs ? `${name}?${qs}` : name);
       try {
@@ -2060,7 +2234,7 @@ export function ArcProvider({
           headers: { Accept: "application/json" },
           signal: opts?.signal,
         });
-        const cleared = checkClearCache(res);
+        const cleared = checkClearCache(res, opts?.signal);
         req?.update({ status: res.status });
         const contentType = res.headers.get("content-type") ?? "";
         if (!contentType.includes("application/json")) {
@@ -2085,7 +2259,7 @@ export function ArcProvider({
           return { ok: false, error, fields: body.fields };
         }
         req?.update({ end: performance.now(), result: body.data });
-        if (!cleared) {
+        if (!cleared && cacheEpochRef.current === startEpoch) {
           const cache = queryCacheRef.current;
           cache.delete(cacheKey);
           if (cache.size >= QUERY_CACHE_MAX_ENTRIES) {
@@ -2138,14 +2312,36 @@ export function ArcProvider({
 
   useEffect(() => {
     const onPopState = () => {
-      saveCurrentEntryState();
       const histState = window.history.state as { __arcKey?: string; __arcShallowBase?: string } | null;
+      const url = window.location.pathname + window.location.search;
+      const hash = window.location.hash;
+
+      // Native same-page #fragment navigation fires popstate with null state (no __arcKey).
+      // Stamp a unique entry key and keep the browser's fragment scroll intact instead of
+      // colliding with "initial" and yanking scroll back to the initial saved position.
+      if (histState?.__arcKey == null && url === stateRef.current.url && hash !== "" && hash !== stateRef.current.hash) {
+        const nextKey = `arc:${sessionIDRef.current}:${++historyKeySeqRef.current}`;
+        currentHistoryKeyRef.current = nextKey;
+        const baseState =
+          histState && typeof histState === "object" && !Array.isArray(histState) ? histState : {};
+        window.history.replaceState({ ...baseState, __arcKey: nextKey }, "", url + hash);
+        pendingScrollActionRef.current = { kind: "none" };
+        navAbortRef.current?.abort();
+        setState((prev) => ({
+          ...prev,
+          hash,
+          navigating: false,
+          pendingUrl: null,
+          revision: prev.revision + 1,
+        }));
+        return;
+      }
+
+      saveCurrentEntryState();
       const restoredKey = histState?.__arcKey ?? "initial";
       currentHistoryKeyRef.current = restoredKey;
       pendingScrollActionRef.current = { kind: "restore", key: restoredKey };
 
-      const url = window.location.pathname + window.location.search;
-      const hash = window.location.hash;
       // Back to the page on screen, or to another fragment of it: no request is
       // needed, but a navigation still pending must not replace the page later.
       if (url === stateRef.current.url) {
@@ -2242,6 +2438,8 @@ export function ArcProvider({
         let pendingRedirect: string | null = null;
         let sawInitOrRedirect = false;
         let pendingSnap: RouteCacheEntry | null = null;
+        let revalUrl = stateRef.current.url;
+        let revalEpoch = cacheEpochRef.current;
         let hadDeferErr = false;
 
         await readNDJSON(res, (frame) => {
@@ -2265,6 +2463,8 @@ export function ArcProvider({
               pendingRedirect = frame.redirect;
             }
             if (actionResult.ok) {
+              cacheEpochRef.current++;
+              revalEpoch = cacheEpochRef.current;
               routeCacheRef.current.clear();
             }
             return;
@@ -2274,7 +2474,7 @@ export function ArcProvider({
             if (canApplyRouteUpdate()) {
               appliedUpdateSeqRef.current = myUpdateSeq;
               appliedRouteUpdate = true;
-              void navigate(frame.location, { replace: true });
+              void navigate(frame.location, { replace: true, bypassBlocker: "all" });
             }
             return;
           }
@@ -2306,6 +2506,7 @@ export function ArcProvider({
               appliedUpdateSeqRef.current = myUpdateSeq;
               appliedRouteUpdate = true;
               const init = frame as unknown as InitPayload;
+              revalUrl = init.url;
               req?.update({ loaders: init.dev?.timingMs });
               pendingSnap = snapshotFromInit(init, revalStore);
               applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
@@ -2316,18 +2517,24 @@ export function ArcProvider({
             const df = frame as unknown as DeferFrame;
             if (!df.ok) hadDeferErr = true;
             if (appliedRouteUpdate && canApplyRouteUpdate()) {
-              pushDefer(revalStore, req, df);
+              pushDefer(revalStore, req, df, revalUrl);
             }
           }
         });
 
-        if (pendingSnap && !hadDeferErr && !clearedCache) {
+        if (
+          pendingSnap &&
+          canApplyRouteUpdate() &&
+          !hadDeferErr &&
+          !clearedCache &&
+          cacheEpochRef.current === revalEpoch
+        ) {
           saveRouteCacheEntry({ ...(pendingSnap as RouteCacheEntry), fetchedAt: Date.now() });
         }
 
         if (pendingRedirect && !sawInitOrRedirect && canApplyRouteUpdate()) {
           appliedUpdateSeqRef.current = myUpdateSeq;
-          void navigate(pendingRedirect, { replace: true });
+          void navigate(pendingRedirect, { replace: true, bypassBlocker: "all" });
         }
 
         return actionResult;
@@ -2359,11 +2566,15 @@ export function ArcProvider({
     prefetch,
     revalidate,
     resolveHref,
+    getCurrentLocation,
+    isNavigating,
     registerBlocker,
     registerSnapshot,
     submitAction,
     runQuery,
     getCachedQuery,
+    peekCachedQuery,
+    subscribeClearCache,
     subscribePendingActions,
     getPendingActions,
     setError,
@@ -2526,6 +2737,7 @@ export function useSearchParams(): [
 ] {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useSearchParams must be called inside ArcProvider");
+  const { navigate, getCurrentLocation } = ctx;
   const parsed = parseRelativeURL(ctx.state.url);
   const searchParams = useMemo(() => new URLSearchParams(parsed.search), [parsed.search]);
 
@@ -2534,19 +2746,20 @@ export function useSearchParams(): [
       next: SearchInput | ((prev: URLSearchParams) => SearchInput),
       opts?: { replace?: boolean; shallow?: boolean; scroll?: boolean }
     ) => {
-      const current = parseRelativeURL(ctx.state.url);
+      const loc = getCurrentLocation();
+      const current = parseRelativeURL(loc.url);
       const prevParams = new URLSearchParams(current.search);
       const nextInput = typeof next === "function" ? next(prevParams) : next;
       const qs = encodeSearchParams(nextInput);
-      const hash = ctx.state.hash || current.hash;
+      const hash = loc.hash || current.hash;
       const target = current.pathname + (qs ? `?${qs}` : "") + hash;
-      void ctx.navigate(target, {
+      void navigate(target, {
         replace: opts?.replace,
         shallow: opts?.shallow,
         scroll: opts?.scroll,
       });
     },
-    [ctx]
+    [getCurrentLocation, navigate]
   );
 
   return [searchParams, setSearchParams];
@@ -2559,17 +2772,18 @@ export function useSearchParams(): [
 export function useSnapshot<T>(key: string, value: T, restore: (value: T) => void): void {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useSnapshot must be called inside ArcProvider");
+  const { registerSnapshot } = ctx;
   const valueRef = useRef(value);
   valueRef.current = value;
   const restoreRef = useRef(restore);
   restoreRef.current = restore;
 
   useEffect(() => {
-    return ctx.registerSnapshot(key, {
+    return registerSnapshot(key, {
       get: () => valueRef.current,
       restore: (saved) => restoreRef.current(saved as T),
     });
-  }, [ctx, key]);
+  }, [registerSnapshot, key]);
 }
 
 /**
@@ -2582,44 +2796,70 @@ export function useBlocker(
 ): Blocker {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useBlocker must be called inside ArcProvider");
+  const { navigate, registerBlocker, getCurrentLocation } = ctx;
   const [blocked, setBlocked] = useState<{ nextUrl: string; navOpts?: InternalNavigateOptions } | null>(null);
   const blockedRef = useRef<{ nextUrl: string; navOpts?: InternalNavigateOptions } | null>(null);
   const shouldBlockRef = useRef(shouldBlock);
   shouldBlockRef.current = shouldBlock;
+  const entryRef = useRef<BlockerEntry | null>(null);
 
   useEffect(() => {
-    return ctx.registerBlocker({
+    const entry: BlockerEntry = {
       shouldBlock: (args) => {
         const pred = shouldBlockRef.current;
         return typeof pred === "function" ? pred(args) : Boolean(pred);
       },
       onBlock: (nextUrl, navOpts) => {
-        const entry = { nextUrl, navOpts };
-        blockedRef.current = entry;
-        setBlocked(entry);
+        const next = { nextUrl, navOpts };
+        blockedRef.current = next;
+        setBlocked(next);
       },
-    });
-  }, [ctx]);
+    };
+    entryRef.current = entry;
+    const unregister = registerBlocker(entry);
+    return () => {
+      if (entryRef.current === entry) entryRef.current = null;
+      unregister();
+    };
+  }, [registerBlocker]);
+
+  useEffect(() => {
+    if (shouldBlock === false && blockedRef.current !== null) {
+      blockedRef.current = null;
+      setBlocked(null);
+    }
+  }, [shouldBlock]);
 
   const blockUnload = opts?.blockUnload ?? true;
-  const staticBlock = shouldBlock === true;
+  const listenUnload = blockUnload && (shouldBlock === true || typeof shouldBlock === "function");
   useEffect(() => {
-    if (!staticBlock || !blockUnload || typeof window === "undefined") return;
+    if (!listenUnload || typeof window === "undefined") return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
+      const pred = shouldBlockRef.current;
+      const active =
+        typeof pred === "function"
+          ? pred({ currentUrl: getCurrentLocation().url, nextUrl: "" })
+          : Boolean(pred);
+      if (active) {
+        e.preventDefault();
+      }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [staticBlock, blockUnload]);
+  }, [listenUnload, getCurrentLocation]);
 
   const proceed = useCallback(() => {
     const current = blockedRef.current;
     blockedRef.current = null;
     setBlocked(null);
     if (current) {
-      void ctx.navigate(current.nextUrl, { ...current.navOpts, bypassBlocker: true });
+      const prevApproved =
+        current.navOpts?.bypassBlocker instanceof Set ? current.navOpts.bypassBlocker : undefined;
+      const nextApproved = new Set<BlockerEntry>(prevApproved);
+      if (entryRef.current) nextApproved.add(entryRef.current);
+      void navigate(current.nextUrl, { ...current.navOpts, bypassBlocker: nextApproved });
     }
-  }, [ctx]);
+  }, [navigate]);
 
   const reset = useCallback(() => {
     blockedRef.current = null;
@@ -2641,6 +2881,7 @@ export function useBlocker(
 export function usePoll(intervalMs: number, opts?: PollOptions): void {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("usePoll must be called inside ArcProvider");
+  const { revalidate, isNavigating } = ctx;
   const enabled = opts?.enabled ?? true;
   const pauseInBackground = opts?.pauseInBackground ?? true;
   const onlyKey = (opts?.only ?? []).join(",");
@@ -2672,9 +2913,13 @@ export function usePoll(intervalMs: number, opts?: PollOptions): void {
 
     const tick = async () => {
       if (!active || inFlight || isHidden()) return;
+      if (isNavigating()) {
+        schedule();
+        return;
+      }
       inFlight = true;
       try {
-        await ctx.revalidate(only ? { only } : undefined);
+        await revalidate(only ? { only, background: true } : { background: true });
       } finally {
         inFlight = false;
         if (active) schedule();
@@ -2701,7 +2946,7 @@ export function usePoll(intervalMs: number, opts?: PollOptions): void {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
-  }, [ctx, enabled, intervalMs, onlyKey, pauseInBackground]);
+  }, [revalidate, isNavigating, enabled, intervalMs, onlyKey, pauseInBackground]);
 }
 
 /**
@@ -2711,35 +2956,53 @@ export function usePoll(intervalMs: number, opts?: PollOptions): void {
 export function WhenVisible({ only, fallback = null, rootMargin, once = true, children }: WhenVisibleProps) {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("WhenVisible must be rendered inside ArcProvider");
+  const { revalidate } = ctx;
   const [loaded, setLoaded] = useState(false);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const inFlightRef = useRef(false);
   const onlyKey = Array.isArray(only) ? only.join(",") : only;
 
   useEffect(() => {
     if (loaded && once) return;
+    let active = true;
     const onlyList = onlyKey ? onlyKey.split(",") : [];
+    let observer: IntersectionObserver | null = null;
     const load = () => {
-      void ctx.revalidate({ only: onlyList }).then(() => {
-        setLoaded(true);
-      });
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      void revalidate({ only: onlyList, background: true })
+        .then((ok) => {
+          if (!active) return;
+          if (ok) {
+            if (once) observer?.disconnect();
+            setLoaded(true);
+          }
+        })
+        .finally(() => {
+          inFlightRef.current = false;
+        });
     };
     const el = hostRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       load();
-      return;
+      return () => {
+        active = false;
+      };
     }
-    const observer = new IntersectionObserver(
+    observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          if (once) observer.disconnect();
           load();
         }
       },
       rootMargin ? { rootMargin } : undefined
     );
     observer.observe(el);
-    return () => observer.disconnect();
-  }, [ctx, loaded, once, onlyKey, rootMargin]);
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [revalidate, loaded, once, onlyKey, rootMargin]);
 
   return <div ref={hostRef}>{loaded ? children : fallback}</div>;
 }
@@ -2770,6 +3033,7 @@ export function useFormState(): FormState {
 export function useAction<In = Record<string, unknown>, Out = unknown>(name: string) {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useAction must be called inside ArcProvider");
+  const { submitAction } = ctx;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -2792,7 +3056,7 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
       setError(null);
       setFieldErrors({});
       try {
-        const res = await ctx.submitAction<Out>(name, input, opts);
+        const res = await submitAction<Out>(name, input, opts);
         if (seq === seqRef.current) {
           if (!res.ok) {
             setError(res.error ?? "action failed");
@@ -2811,7 +3075,7 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
         }
       }
     },
-    [ctx, name]
+    [submitAction, name]
   );
 
   return { submit, pending, error, fieldErrors, data, reset };
@@ -2828,26 +3092,36 @@ export function useQuery<In = Record<string, unknown>, Out = unknown>(
 ): QueryResult<Out> {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useQuery must be called inside ArcProvider");
+  const { runQuery, getCachedQuery, peekCachedQuery, subscribeClearCache } = ctx;
 
   const enabled = opts?.enabled ?? true;
   const staleTime = opts?.staleTime ?? 0;
   const qs = encodeQueryParams(input);
   const inputRef = useRef(input);
   inputRef.current = input;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
 
-  const initialHit = enabled ? ctx.getCachedQuery<Out>(name, input, staleTime) : { hit: false as const };
-  const [data, setData] = useState<Out | undefined>(() => (initialHit.hit ? initialHit.data : undefined));
+  const [data, setData] = useState<Out | undefined>(() => {
+    if (!enabled) return undefined;
+    const hit = peekCachedQuery<Out>(name, input, staleTime);
+    return hit.hit ? hit.data : undefined;
+  });
   const [error, setError] = useState<string | null>(null);
   const [fields, setFields] = useState<Record<string, string>>({});
-  const [fetching, setFetching] = useState(false);
+  const [fetching, setFetching] = useState<boolean>(() => {
+    if (!enabled) return false;
+    return !peekCachedQuery<Out>(name, input, staleTime).hit;
+  });
   const abortRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
+  const prevNameRef = useRef(name);
 
   const execute = useCallback(
     async (force: boolean): Promise<Out | undefined> => {
       abortRef.current?.abort();
       if (!force && staleTime > 0) {
-        const hit = ctx.getCachedQuery<Out>(name, inputRef.current, staleTime);
+        const hit = getCachedQuery<Out>(name, inputRef.current, staleTime);
         if (hit.hit) {
           seqRef.current++;
           setData(hit.data);
@@ -2863,7 +3137,7 @@ export function useQuery<In = Record<string, unknown>, Out = unknown>(
       setFetching(true);
       setError(null);
       setFields({});
-      const res = await ctx.runQuery<Out>(name, inputRef.current, {
+      const res = await runQuery<Out>(name, inputRef.current, {
         signal: controller.signal,
         staleTime,
         force,
@@ -2882,10 +3156,20 @@ export function useQuery<In = Record<string, unknown>, Out = unknown>(
       setFields({});
       return res.data;
     },
-    [ctx, name, staleTime]
+    [getCachedQuery, name, runQuery, staleTime]
   );
 
+  const executeRef = useRef(execute);
+  executeRef.current = execute;
+
   useEffect(() => {
+    if (prevNameRef.current !== name) {
+      prevNameRef.current = name;
+      const hit = enabled ? peekCachedQuery<Out>(name, inputRef.current, staleTime) : { hit: false as const };
+      setData(hit.hit ? hit.data : undefined);
+      setError(null);
+      setFields({});
+    }
     if (!enabled) {
       abortRef.current?.abort();
       setFetching(false);
@@ -2895,7 +3179,23 @@ export function useQuery<In = Record<string, unknown>, Out = unknown>(
     return () => {
       abortRef.current?.abort();
     };
-  }, [enabled, execute, qs]);
+  }, [enabled, execute, name, peekCachedQuery, qs, staleTime]);
+
+  useEffect(() => {
+    return subscribeClearCache((source) => {
+      if (source && source === abortRef.current?.signal) return;
+      abortRef.current?.abort();
+      seqRef.current++;
+      setData(undefined);
+      setError(null);
+      setFields({});
+      if (enabledRef.current) {
+        void executeRef.current(true);
+      } else {
+        setFetching(false);
+      }
+    });
+  }, [subscribeClearCache]);
 
   const refetch = useCallback(() => execute(true), [execute]);
 
@@ -2916,6 +3216,7 @@ export function useQuery<In = Record<string, unknown>, Out = unknown>(
 export function useFetcher<Out = unknown>(): FetcherResult<Out> {
   const ctx = useContext(RouterContext);
   if (!ctx) throw new Error("useFetcher must be called inside ArcProvider");
+  const { submitAction, runQuery } = ctx;
 
   const [state, setState] = useState<"idle" | "submitting" | "loading">("idle");
   const [data, setData] = useState<Out | undefined>(undefined);
@@ -2941,7 +3242,7 @@ export function useFetcher<Out = unknown>(): FetcherResult<Out> {
       setState("submitting");
       setError(null);
       setFieldErrors({});
-      const res = await ctx.submitAction<Out>(name, input ?? {}, opts);
+      const res = await submitAction<Out>(name, input ?? {}, opts);
       if (seq === seqRef.current) {
         setState("idle");
         if (!res.ok) {
@@ -2955,7 +3256,7 @@ export function useFetcher<Out = unknown>(): FetcherResult<Out> {
       }
       return res;
     },
-    [ctx]
+    [submitAction]
   );
 
   const load = useCallback(
@@ -2967,7 +3268,7 @@ export function useFetcher<Out = unknown>(): FetcherResult<Out> {
       setState("loading");
       setError(null);
       setFieldErrors({});
-      const res = await ctx.runQuery<QOut>(name, input, {
+      const res = await runQuery<QOut>(name, input, {
         signal: controller.signal,
         staleTime: opts?.staleTime,
       });
@@ -2985,7 +3286,7 @@ export function useFetcher<Out = unknown>(): FetcherResult<Out> {
       setFieldErrors({});
       return res.data;
     },
-    [ctx]
+    [runQuery]
   );
 
   return { state, data, error, fieldErrors, submit, load, reset };
@@ -3059,12 +3360,24 @@ export type FormProps<Out = unknown> = Omit<
   revalidate?: boolean | string[];
 };
 
+type ParamKeys<T> = {
+  [P in keyof T]: string extends P ? never : number extends P ? never : symbol extends P ? never : P;
+}[keyof T];
+
+type RouteParamsSpec<T> = [ParamKeys<T>] extends [never]
+  ? string extends keyof T
+    ? [T[string & keyof T]] extends [never]
+      ? { required: false; params: Record<string, never> }
+      : { required: false; params: Record<string, string | number> }
+    : { required: false; params: Record<string, never> }
+  : { required: true; params: { [P in ParamKeys<T>]: string | number } };
+
 type TypedRouteTarget<
   TParams extends { [K in keyof TParams]: Record<string, string> },
   K extends keyof TParams & string,
-> = keyof TParams[K] extends never
-  ? { route: K; params?: Record<string, never>; search?: SearchInput; hash?: string }
-  : { route: K; params: { [P in keyof TParams[K]]: string | number }; search?: SearchInput; hash?: string };
+> = RouteParamsSpec<TParams[K]>["required"] extends true
+  ? { route: K; params: RouteParamsSpec<TParams[K]>["params"]; search?: SearchInput; hash?: string }
+  : { route: K; params?: RouteParamsSpec<TParams[K]>["params"]; search?: SearchInput; hash?: string };
 
 /**
  * Creates strongly typed route, action, and query hooks bound to your generated
@@ -3102,15 +3415,15 @@ export function createTypedHooks<
     },
     useHref(): <K extends keyof TParams & string>(
       route: K,
-      opts?: keyof TParams[K] extends never
-        ? { params?: Record<string, never>; search?: SearchInput; hash?: string }
-        : { params: { [P in keyof TParams[K]]: string | number }; search?: SearchInput; hash?: string }
+      ...args: RouteParamsSpec<TParams[K]>["required"] extends true
+        ? [opts: { params: RouteParamsSpec<TParams[K]>["params"]; search?: SearchInput; hash?: string }]
+        : [opts?: { params?: RouteParamsSpec<TParams[K]>["params"]; search?: SearchInput; hash?: string }]
     ) => string {
       return useHref() as <K extends keyof TParams & string>(
         route: K,
-        opts?: keyof TParams[K] extends never
-          ? { params?: Record<string, never>; search?: SearchInput; hash?: string }
-          : { params: { [P in keyof TParams[K]]: string | number }; search?: SearchInput; hash?: string }
+        ...args: RouteParamsSpec<TParams[K]>["required"] extends true
+          ? [opts: { params: RouteParamsSpec<TParams[K]>["params"]; search?: SearchInput; hash?: string }]
+          : [opts?: { params?: RouteParamsSpec<TParams[K]>["params"]; search?: SearchInput; hash?: string }]
       ) => string;
     },
     usePrefetch(): (to: ArcHref<TPath>) => void {

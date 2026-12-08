@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -323,5 +324,147 @@ func TestScopedRevalidationOptOutRevalidationAndClearClientCache(t *testing.T) {
 	app.Handler().ServeHTTP(logoutRec, logoutReq)
 	if logoutRec.Code != http.StatusOK || logoutRec.Header().Get("X-Arc-Clear-Cache") != "1" {
 		t.Fatalf("expected X-Arc-Clear-Cache: 1, got code=%d hdr=%q", logoutRec.Code, logoutRec.Header().Get("X-Arc-Clear-Cache"))
+	}
+}
+
+func TestQueryAndRevalidationReviewRegressions(t *testing.T) {
+	// 1. Action with X-Arc-Only returning Redirect strips X-Arc-Only so destination loaders run.
+	var rootCalls, projCalls, otherCalls atomic.Int32
+	app := arc.New(
+		arc.WithDevServer("http://localhost:5173", "src/main.tsx"),
+		arc.WithLogger(slog.New(slog.DiscardHandler)),
+	)
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (string, error) {
+		rootCalls.Add(1)
+		return "root", nil
+	})
+	proj := arc.Layout(app, "/projects/{id}", "project", func(ctx context.Context, w *arc.Responder, r *http.Request) (string, error) {
+		projCalls.Add(1)
+		return r.PathValue("id"), nil
+	}, arc.Parent(root))
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (string, error) {
+		return "tasks", nil
+	}, arc.Parent(proj))
+	arc.Page(app, "/other", "other", func(ctx context.Context, w *arc.Responder, r *http.Request) (string, error) {
+		otherCalls.Add(1)
+		return "other", nil
+	}, arc.Parent(root))
+	arc.Action(app, "tasks.move", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (struct{}, error) {
+		return struct{}{}, arc.Redirect("/other", http.StatusSeeOther)
+	})
+
+	// 1a. X-Arc-Only: project overrides X-Arc-Loaded: root,project:id=42.
+	onlyLoadedReq := httptest.NewRequest("GET", "http://example.com/projects/42/tasks", nil)
+	onlyLoadedReq.Header.Set("Accept", "application/x-ndjson")
+	onlyLoadedReq.Header.Set("X-Arc-Loaded", "root,project:id=42")
+	onlyLoadedReq.Header.Set("X-Arc-Only", "project")
+	onlyLoadedRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(onlyLoadedRec, onlyLoadedReq)
+	if onlyLoadedRec.Code != http.StatusOK || projCalls.Load() != 1 || rootCalls.Load() != 0 {
+		t.Fatalf("X-Arc-Only must override X-Arc-Loaded: code=%d root=%d proj=%d", onlyLoadedRec.Code, rootCalls.Load(), projCalls.Load())
+	}
+
+	// 1b. Redirecting action with X-Arc-Only: tasks strips X-Arc-Only for destination /other.
+	redirReq := httptest.NewRequest("POST", "http://example.com/_arc/action/tasks.move", strings.NewReader(`{}`))
+	redirReq.Header.Set("Content-Type", "application/json")
+	redirReq.Header.Set("Accept", "application/x-ndjson")
+	redirReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	redirReq.Header.Set("X-Arc-Route", "/projects/42/tasks")
+	redirReq.Header.Set("X-Arc-Only", "tasks")
+	redirRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(redirRec, redirReq)
+	if redirRec.Code != http.StatusOK || otherCalls.Load() != 1 || rootCalls.Load() != 1 {
+		t.Fatalf("action redirect must strip X-Arc-Only and run destination loaders: code=%d root=%d other=%d body=%s",
+			redirRec.Code, rootCalls.Load(), otherCalls.Load(), redirRec.Body.String())
+	}
+
+	// 2. Unmarshalable query output returns clean 500 JSON without Cache-Control, and NaN/Inf floats return 400.
+	type floatIn struct {
+		Min float64 `json:"min"`
+	}
+	prodApp := arc.New(arc.WithLogger(slog.New(slog.DiscardHandler)))
+	arc.Query(prodApp, "bad.json", func(ctx context.Context, w *arc.Responder, r *http.Request, in floatIn) (map[string]float64, error) {
+		w.SetCacheControl(arc.CacheControl{Public: true, MaxAge: time.Minute})
+		return map[string]float64{"val": math.NaN()}, nil
+	})
+	badRec := httptest.NewRecorder()
+	prodApp.Handler().ServeHTTP(badRec, httptest.NewRequest("GET", "http://example.com/_arc/query/bad.json", nil))
+	if badRec.Code != http.StatusInternalServerError {
+		t.Fatalf("unmarshalable query output must return 500, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	if cc := badRec.Header().Get("Cache-Control"); cc != "" {
+		t.Fatalf("failed query marshal must not emit Cache-Control, got %q", cc)
+	}
+	var badBody map[string]any
+	if err := json.Unmarshal(badRec.Body.Bytes(), &badBody); err != nil || badBody["ok"] != false || badBody["error"] != "query failed" {
+		t.Fatalf("expected generic 500 JSON error, got %q (err=%v)", badRec.Body.String(), err)
+	}
+	for _, raw := range []string{"NaN", "Inf", "-Inf"} {
+		nanRec := httptest.NewRecorder()
+		prodApp.Handler().ServeHTTP(nanRec, httptest.NewRequest("GET", "http://example.com/_arc/query/bad.json?min="+raw, nil))
+		if nanRec.Code != http.StatusBadRequest {
+			t.Fatalf("float query param %q must return 400, got %d: %s", raw, nanRec.Code, nanRec.Body.String())
+		}
+	}
+
+	// 3. Embedded anonymous struct (value + pointer + outer-field shadowing) in query input.
+	type Pagination struct {
+		Page  int `json:"page"`
+		Limit int `json:"limit"`
+	}
+	type OptionalFilter struct {
+		Status string `json:"status"`
+	}
+	type listIn struct {
+		Pagination
+		*OptionalFilter
+		Limit int `json:"limit"` // shadows Pagination.Limit
+	}
+	type listOut struct {
+		Page         int    `json:"page"`
+		OuterLimit   int    `json:"outerLimit"`
+		InnerLimit   int    `json:"innerLimit"`
+		HasFilter    bool   `json:"hasFilter"`
+		FilterStatus string `json:"filterStatus"`
+	}
+	arc.Query(prodApp, "items.list", func(ctx context.Context, w *arc.Responder, r *http.Request, in listIn) (listOut, error) {
+		out := listOut{
+			Page:       in.Page,
+			OuterLimit: in.Limit,
+			InnerLimit: in.Pagination.Limit,
+			HasFilter:  in.OptionalFilter != nil,
+		}
+		if in.OptionalFilter != nil {
+			out.FilterStatus = in.OptionalFilter.Status
+		}
+		return out, nil
+	})
+
+	// Unused pointer embedded struct stays nil; outer field shadows embedded field.
+	embRec1 := httptest.NewRecorder()
+	prodApp.Handler().ServeHTTP(embRec1, httptest.NewRequest("GET", "http://example.com/_arc/query/items.list?page=3&limit=25", nil))
+	var embResp1 struct {
+		OK   bool    `json:"ok"`
+		Data listOut `json:"data"`
+	}
+	if err := json.Unmarshal(embRec1.Body.Bytes(), &embResp1); err != nil || !embResp1.OK {
+		t.Fatalf("embedded query failed: code=%d body=%s err=%v", embRec1.Code, embRec1.Body.String(), err)
+	}
+	if embResp1.Data.Page != 3 || embResp1.Data.OuterLimit != 25 || embResp1.Data.InnerLimit != 0 || embResp1.Data.HasFilter {
+		t.Fatalf("unexpected embedded decode without filter: %+v", embResp1.Data)
+	}
+
+	// Present query param allocates pointer embedded struct cleanly.
+	embRec2 := httptest.NewRecorder()
+	prodApp.Handler().ServeHTTP(embRec2, httptest.NewRequest("GET", "http://example.com/_arc/query/items.list?page=2&status=open", nil))
+	var embResp2 struct {
+		OK   bool    `json:"ok"`
+		Data listOut `json:"data"`
+	}
+	if err := json.Unmarshal(embRec2.Body.Bytes(), &embResp2); err != nil || !embResp2.OK {
+		t.Fatalf("embedded pointer query failed: code=%d body=%s err=%v", embRec2.Code, embRec2.Body.String(), err)
+	}
+	if embResp2.Data.Page != 2 || !embResp2.Data.HasFilter || embResp2.Data.FilterStatus != "open" {
+		t.Fatalf("unexpected embedded decode with filter: %+v", embResp2.Data)
 	}
 }
