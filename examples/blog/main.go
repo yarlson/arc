@@ -136,7 +136,7 @@ func newBlogApp() *arc.App {
 
 		p.Comments = arc.Async(ctx, func(ctx context.Context) ([]Comment, error) {
 			store.mu.Lock()
-			copied := append([]Comment(nil), store.comments[slug]...)
+			copied := append([]Comment{}, store.comments[slug]...)
 			store.mu.Unlock()
 			return copied, nil
 		})

@@ -3,8 +3,10 @@ package arc_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"mime/multipart"
 	"net/http"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -186,5 +188,146 @@ func TestWriteTypesMapsMultipartFileHeadersToFileTypes(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in generated types:\n%s", want, got)
 		}
+	}
+}
+
+type tgGenericPage[T any] struct {
+	Items []T `json:"items"`
+}
+
+type tgGenericPair[K, V any] struct {
+	Key   K `json:"key"`
+	Value V `json:"value"`
+}
+
+type tgUUID [16]byte
+
+func (u tgUUID) MarshalText() ([]byte, error) {
+	return []byte("00000000-0000-0000-0000-000000000000"), nil
+}
+
+type tgPtrText struct {
+	raw string
+}
+
+func (p *tgPtrText) MarshalText() ([]byte, error) {
+	return []byte(p.raw), nil
+}
+
+type tgCustomJSON struct {
+	Count int `json:"count"`
+}
+
+func (c tgCustomJSON) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Count int `json:"count"`
+	}{Count: c.Count})
+}
+
+func (c tgCustomJSON) MarshalText() ([]byte, error) {
+	return []byte("custom"), nil
+}
+
+func TestWriteTypesSanitizesGenericStructNames(t *testing.T) {
+	type payload struct {
+		Single tgGenericPage[tgStats]           `json:"single"`
+		Slice  tgGenericPage[[]tgStats]         `json:"slice"`
+		Pair   tgGenericPair[string, *tgStats]  `json:"pair"`
+	}
+	app := arc.New()
+	arc.Page(app, "/generics", "generics", func(ctx context.Context, w *arc.Responder, r *http.Request) (payload, error) {
+		return payload{}, nil
+	})
+
+	var buf bytes.Buffer
+	if err := app.WriteTypes(&buf); err != nil {
+		t.Fatalf("WriteTypes failed: %v", err)
+	}
+	got := buf.String()
+
+	for _, want := range []string{
+		"export interface tgGenericPage_tgStats {",
+		"export interface tgGenericPage_tgStats2 {",
+		"export interface tgGenericPair_string_tgStats {",
+		"single: tgGenericPage_tgStats;",
+		"slice: tgGenericPage_tgStats2;",
+		"pair: tgGenericPair_string_tgStats;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in generated types:\n%s", want, got)
+		}
+	}
+
+	for line := range strings.SplitSeq(got, "\n") {
+		name, ok := strings.CutPrefix(line, "export interface ")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSuffix(name, " {")
+		if strings.ContainsAny(name, "[].,/* ") {
+			t.Errorf("invalid TypeScript interface name %q in:\n%s", name, got)
+		}
+	}
+}
+
+func TestWriteTypesMapsRawMessageAndTextMarshalers(t *testing.T) {
+	type Record struct {
+		Value string `json:"value"`
+	}
+	type payload struct {
+		Raw        json.RawMessage        `json:"raw"`
+		OptRaw     *json.RawMessage       `json:"optRaw,omitempty"`
+		Bytes      []byte                 `json:"bytes"`
+		Addr       netip.Addr             `json:"addr"`
+		ID         tgUUID                 `json:"id"`
+		Code       tgPtrText              `json:"code"`
+		OptCode    *tgPtrText             `json:"optCode,omitempty"`
+		CustomJSON tgCustomJSON           `json:"customJson"`
+		At         time.Time              `json:"at"`
+		ByAddrPtr  map[*netip.Addr]string `json:"byAddrPtr"`
+		Record     Record                 `json:"record"`
+	}
+	// Confirm Go's encoding/json actually serializes non-pointer tgPtrText as {}
+	// while *tgPtrText serializes as a string, matching the emitted TS types.
+	samplePtr := tgPtrText{raw: "abc"}
+	encoded, err := json.Marshal(payload{Code: tgPtrText{raw: "val"}, OptCode: &samplePtr})
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"code":{}`) || !strings.Contains(string(encoded), `"optCode":"abc"`) {
+		t.Fatalf("unexpected encoding/json behavior for tgPtrText: %s", encoded)
+	}
+
+	app := arc.New()
+	arc.Page(app, "/special", "special", func(ctx context.Context, w *arc.Responder, r *http.Request) (payload, error) {
+		return payload{}, nil
+	})
+
+	var buf bytes.Buffer
+	if err := app.WriteTypes(&buf); err != nil {
+		t.Fatalf("WriteTypes failed: %v", err)
+	}
+	got := buf.String()
+
+	for _, want := range []string{
+		"raw: unknown;",
+		"optRaw?: unknown | null;",
+		"bytes: string;",
+		"addr: string;",
+		"id: string;",
+		"code: tgPtrText;",
+		"optCode?: string | null;",
+		"customJson: tgCustomJSON;",
+		"at: string;",
+		"byAddrPtr: Record<string, string>;",
+		"export interface Record2 {",
+		"record: Record2;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in generated types:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "export interface Record {") {
+		t.Errorf("Go struct Record shadowed built-in TS Record:\n%s", got)
 	}
 }

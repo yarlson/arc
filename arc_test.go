@@ -3,11 +3,13 @@ package arc_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yarlson/arc"
 )
@@ -317,4 +319,100 @@ func TestParamAwareIntermediateLayoutReuse(t *testing.T) {
 	if !strings.Contains(rec3.Body.String(), `"project":"id=99"`) {
 		t.Fatalf("expected updated layoutKeys for id=99: %s", rec3.Body.String())
 	}
+}
+
+func TestParentFailureCancelsDescendantLoadersImmediately(t *testing.T) {
+	t.Run("parent redirect cancels blocked child loader", func(t *testing.T) {
+		childStarted := make(chan struct{})
+		childErrCh := make(chan error, 1)
+
+		app := arc.New()
+		root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
+			<-childStarted
+			w.SetCookie(&http.Cookie{Name: "flash", Value: "login"})
+			return rootData{}, arc.Redirect("/login", http.StatusFound)
+		})
+		arc.Page(app, "/dashboard", "dashboard", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
+			close(childStarted)
+			<-ctx.Done()
+			childErrCh <- ctx.Err()
+			return settingsData{}, ctx.Err()
+		}, arc.Parent(root))
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req := httptest.NewRequest("GET", "http://example.com/dashboard", nil).WithContext(reqCtx)
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" {
+			t.Fatalf("expected 302 -> /login, got %d -> %q", rec.Code, rec.Header().Get("Location"))
+		}
+		if !strings.Contains(rec.Header().Get("Set-Cookie"), "flash=login") {
+			t.Fatalf("expected parent redirect cookie, got %q", rec.Header().Get("Set-Cookie"))
+		}
+		if err := <-childErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected child loader to receive context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("parent panic cancels blocked child loader", func(t *testing.T) {
+		childStarted := make(chan struct{})
+		childErrCh := make(chan error, 1)
+
+		app := arc.New()
+		root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
+			<-childStarted
+			panic("boom")
+		})
+		arc.Page(app, "/panic-child", "child", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
+			close(childStarted)
+			<-ctx.Done()
+			childErrCh <- ctx.Err()
+			return settingsData{}, ctx.Err()
+		}, arc.Parent(root))
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req := httptest.NewRequest("GET", "http://example.com/panic-child", nil).WithContext(reqCtx)
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500, got %d", rec.Code)
+		}
+		if err := <-childErrCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected child loader to receive context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("child StatusError does not cancel ancestor layout", func(t *testing.T) {
+		childFailed := make(chan struct{})
+
+		app := arc.New()
+		root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
+			select {
+			case <-childFailed:
+				return rootData{User: "StillMounted"}, nil
+			case <-ctx.Done():
+				return rootData{}, ctx.Err()
+			}
+		})
+		arc.Page(app, "/missing", "missing", func(ctx context.Context, w *arc.Responder, r *http.Request) (settingsData, error) {
+			defer close(childFailed)
+			return settingsData{}, arc.NotFound("not here")
+		}, arc.Parent(root))
+
+		req := httptest.NewRequest("GET", "http://example.com/missing", nil)
+		req.Header.Set("Accept", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"StillMounted"`) {
+			t.Fatalf("expected ancestor layout data to survive child StatusError: %s", rec.Body.String())
+		}
+	})
 }

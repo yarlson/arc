@@ -36,6 +36,18 @@ func TestBlogExampleSEOStreamingAndValidation(t *testing.T) {
 		t.Fatalf("missing streamed comment in HTML:\n%s", html)
 	}
 
+	// 1b. Post with zero comments streams an empty JSON array ([]), never null
+	emptyResp, err := http.Get(srv.URL + "/posts/streaming-defer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyRaw, _ := io.ReadAll(emptyResp.Body)
+	emptyResp.Body.Close()
+	emptyHTML := string(emptyRaw)
+	if !strings.Contains(emptyHTML, `"value":[]`) || strings.Contains(emptyHTML, `"value":null`) {
+		t.Fatalf("expected empty comments slice to serialize as [], got:\n%s", emptyHTML)
+	}
+
 	// 2. Unknown slug redirects cleanly to /
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	redirResp, err := client.Get(srv.URL + "/posts/does-not-exist")

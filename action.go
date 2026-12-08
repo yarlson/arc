@@ -2,6 +2,7 @@ package arc
 
 import (
 	"context"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -181,6 +182,16 @@ func (a *App) executeAction(w http.ResponseWriter, r *http.Request, act register
 		}
 		var badIn badInputError
 		if errors.As(err, &badIn) {
+			if wantsNDJSON(r) {
+				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"kind":  "action",
+					"ok":    false,
+					"error": "invalid action input",
+				})
+				return
+			}
 			http.Error(w, "invalid action input", http.StatusBadRequest)
 			return
 		}
@@ -465,13 +476,48 @@ func decodeFormValues(values url.Values, dst any) error {
 		if !values.Has(key) {
 			continue
 		}
-		raw := values.Get(key)
 		fv := elem.Field(i)
-		if err := assignFormScalar(fv, raw); err != nil {
+		if err := assignFormField(fv, values[key]); err != nil {
 			return badInputError{err: fmt.Errorf("field %s: %w", key, err)}
 		}
 	}
 	return nil
+}
+
+var textUnmarshalerIface = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+func assignFormField(fv reflect.Value, rawValues []string) error {
+	if len(rawValues) == 0 {
+		return nil
+	}
+	if fv.Kind() == reflect.Pointer {
+		if fv.Type().Implements(textUnmarshalerIface) {
+			return assignFormScalar(fv, rawValues[0])
+		}
+		if elem := fv.Type().Elem(); elem.Kind() == reflect.Slice && elem.Elem().Kind() != reflect.Uint8 {
+			ptr := reflect.New(elem)
+			if err := assignFormField(ptr.Elem(), rawValues); err != nil {
+				return err
+			}
+			fv.Set(ptr)
+			return nil
+		}
+		return assignFormScalar(fv, rawValues[0])
+	}
+	if fv.CanAddr() && fv.Addr().Type().Implements(textUnmarshalerIface) {
+		return assignFormScalar(fv, rawValues[0])
+	}
+	if fv.Kind() == reflect.Slice && fv.Type().Elem().Kind() != reflect.Uint8 {
+		slice := reflect.MakeSlice(fv.Type(), len(rawValues), len(rawValues))
+		for i, raw := range rawValues {
+			if err := assignFormScalar(slice.Index(i), raw); err != nil {
+				return err
+			}
+		}
+		fv.Set(slice)
+		return nil
+	}
+	return assignFormScalar(fv, rawValues[0])
 }
 
 func jsonFieldName(f reflect.StructField) string {
@@ -488,14 +534,41 @@ func jsonFieldName(f reflect.StructField) string {
 	return f.Name
 }
 
+func isSupportedFormScalar(t reflect.Type) bool {
+	if reflect.PointerTo(t).Implements(textUnmarshalerIface) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
+}
+
 func assignFormScalar(fv reflect.Value, raw string) error {
 	if fv.Kind() == reflect.Pointer {
-		ptr := reflect.New(fv.Type().Elem())
+		elem := fv.Type().Elem()
+		if !isSupportedFormScalar(elem) {
+			return fmt.Errorf("unsupported form field type %s", fv.Type())
+		}
+		if raw == "" && (elem.Kind() != reflect.String || fv.Type().Implements(textUnmarshalerIface)) {
+			return nil
+		}
+		ptr := reflect.New(elem)
 		if err := assignFormScalar(ptr.Elem(), raw); err != nil {
 			return err
 		}
 		fv.Set(ptr)
 		return nil
+	}
+	if fv.CanAddr() {
+		if tu, ok := fv.Addr().Interface().(encoding.TextUnmarshaler); ok {
+			return tu.UnmarshalText([]byte(raw))
+		}
 	}
 	switch fv.Kind() {
 	case reflect.String:
@@ -529,6 +602,8 @@ func assignFormScalar(fv reflect.Value, raw string) error {
 			return err
 		}
 		fv.SetFloat(n)
+	default:
+		return fmt.Errorf("unsupported form field type %s", fv.Type())
 	}
 	return nil
 }

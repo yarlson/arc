@@ -267,6 +267,7 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 	errs := make([]error, len(chain))
 	durations := make([]time.Duration, len(chain))
 	responders := make([]*Responder, len(chain))
+	routeCtxs := make([]context.Context, len(chain))
 	routeCancels := make([]context.CancelFunc, len(chain))
 	chainIDs := make([]string, len(chain))
 	layoutKeys := make(map[string]string)
@@ -279,10 +280,6 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			layoutKeys[node.ID] = key
 			skipped[i] = shouldSkipLayout(node, key, loaded)
 		}
-	}
-
-	var wg sync.WaitGroup
-	for i, node := range chain {
 		if skipped[i] {
 			if node.cache != nil {
 				copied := *node.cache
@@ -296,8 +293,25 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			resp.cache = &copied
 		}
 		responders[i] = resp
-		routeCtx, routeCancel := context.WithCancel(ctx)
-		routeCancels[i] = routeCancel
+		routeCtxs[i], routeCancels[i] = context.WithCancel(ctx)
+	}
+
+	cancelFrom := func(start int) {
+		if stream != nil {
+			stream.setMaxRouteIdx(start - 1)
+		}
+		for j := start; j < len(routeCancels); j++ {
+			if routeCancels[j] != nil {
+				routeCancels[j]()
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i, node := range chain {
+		if skipped[i] {
+			continue
+		}
 		wg.Add(1)
 		go func(idx int, nd *Route, w *Responder, rctx context.Context) {
 			defer wg.Done()
@@ -326,6 +340,9 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 					errs[idx] = &loaderError{route: nd, err: pe}
 					hookErr = pe
 				}
+				if errs[idx] != nil {
+					cancelFrom(idx)
+				}
 				if finish != nil {
 					finish(hookErr)
 				}
@@ -337,20 +354,9 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 				return
 			}
 			results[idx] = matchPayload{ID: nd.ID, Data: data}
-		}(i, node, resp, routeCtx)
+		}(i, node, responders[i], routeCtxs[i])
 	}
 	wg.Wait()
-
-	cancelFrom := func(start int) {
-		if stream != nil {
-			stream.setMaxRouteIdx(start - 1)
-		}
-		for j := start; j < len(routeCancels); j++ {
-			if routeCancels[j] != nil {
-				routeCancels[j]()
-			}
-		}
-	}
 
 	buildPartial := func(limit int, includeLimitResponder bool) chainResult {
 		partialKeys := make(map[string]string)
@@ -392,7 +398,6 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		if err == nil {
 			continue
 		}
-		cancelFrom(i)
 		var redir *RedirectError
 		if errors.As(err, &redir) {
 			return chainResult{response: mergeResponders(responders[:i+1])}, redir

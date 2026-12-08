@@ -24,6 +24,7 @@ export class DeferStore {
       promise: TrackedPromise<unknown>;
       resolve: (value: unknown) => void;
       reject: (err: Error) => void;
+      settled: boolean;
     }
   >();
 
@@ -37,7 +38,7 @@ export class DeferStore {
         reject = rej;
       }) as TrackedPromise<unknown>;
       promise.status = "pending";
-      entry = { promise, resolve, reject };
+      entry = { promise, resolve, reject, settled: false };
       this.entries.set(id, entry);
     }
     return entry.promise;
@@ -51,32 +52,70 @@ export class DeferStore {
     }
   }
 
+  private failEntry(
+    entry: { promise: TrackedPromise<unknown>; reject: (err: Error) => void },
+    err: Error
+  ): void {
+    entry.promise.status = "rejected";
+    entry.promise.reason = err;
+    entry.promise.catch(() => {});
+    entry.reject(err);
+  }
+
   resolve(id: number, value: unknown): void {
     this.get(id);
     const entry = this.entries.get(id)!;
-    if (entry.promise.status === "pending") {
-      entry.promise.status = "fulfilled";
-      entry.promise.value = value;
-      entry.resolve(value);
+    if (entry.settled) return;
+    entry.settled = true;
+
+    const revived = reviveData(value, this);
+    if (revived instanceof Promise) {
+      if (revived === entry.promise) {
+        this.failEntry(entry, new Error("circular defer reference"));
+        return;
+      }
+      const tracked = revived as TrackedPromise<unknown>;
+      if (tracked.status === "fulfilled") {
+        entry.promise.status = "fulfilled";
+        entry.promise.value = tracked.value;
+        entry.resolve(tracked.value);
+        return;
+      }
+      if (tracked.status === "rejected") {
+        this.failEntry(entry, tracked.reason ?? new Error("deferred load failed"));
+        return;
+      }
+      revived.then(
+        (v) => {
+          entry.promise.status = "fulfilled";
+          entry.promise.value = v;
+          entry.resolve(v);
+        },
+        (err) => {
+          this.failEntry(entry, err instanceof Error ? err : new Error(String(err)));
+        }
+      );
+      return;
     }
+
+    entry.promise.status = "fulfilled";
+    entry.promise.value = revived;
+    entry.resolve(revived);
   }
 
   /** Rejects the value. `detail` (dev mode only) stays on the error as `arc`. */
   reject(id: number, message: string, detail?: DeferFrame["dev"]): void {
     this.get(id);
     const entry = this.entries.get(id)!;
-    if (entry.promise.status === "pending") {
-      const err: DeferError = Object.assign(new Error(message), detail ? { arc: detail } : {});
-      entry.promise.status = "rejected";
-      entry.promise.reason = err;
-      entry.promise.catch(() => {});
-      entry.reject(err);
-    }
+    if (entry.settled) return;
+    entry.settled = true;
+    const err: DeferError = Object.assign(new Error(message), detail ? { arc: detail } : {});
+    this.failEntry(entry, err);
   }
 }
 
 export function reviveData(value: unknown, store: DeferStore): unknown {
-  if (value === null || typeof value !== "object") return value;
+  if (value === null || typeof value !== "object" || value instanceof Promise) return value;
   if (Array.isArray(value)) return value.map((item) => reviveData(item, store));
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
