@@ -72,6 +72,8 @@ export interface InitPayload {
   layoutKeys?: Record<string, string>;
   /** Metadata of each route in this payload that has arc.Meta. */
   heads?: Record<string, ArcHead>;
+  /** Page route ID to Go pattern map, emitted on initial HTML load only. */
+  patterns?: Record<string, string>;
   title?: string;
   error?: ArcError;
   dev?: DevInfo;
@@ -189,6 +191,70 @@ export type ActionResult<Out = unknown> = {
   fields?: Record<string, string>;
 };
 
+/** Options for submitting a server action via `useAction`, `<Form>`, or `useFetcher`. */
+export interface ActionSubmitOptions {
+  /** Pass `false` to skip revalidation, or a list of route IDs to revalidate selectively. */
+  revalidate?: boolean | string[];
+}
+
+/** Options for `useNavigation().revalidate(...)`. */
+export interface RevalidateOptions {
+  /** Reload only the specified route IDs in the active chain. */
+  only?: string[];
+}
+
+/** Options for `useQuery(...)`. */
+export interface QueryOptions {
+  /** When false, `useQuery` does not fetch automatically. Default: true. */
+  enabled?: boolean;
+  /** Milliseconds a cached query result is considered fresh. Default: 0. */
+  staleTime?: number;
+}
+
+/** Result returned by `useQuery(...)`. */
+export interface QueryResult<Out = unknown> {
+  data: Out | undefined;
+  error: string | null;
+  fields: Record<string, string>;
+  loading: boolean;
+  fetching: boolean;
+  refetch: () => Promise<Out | undefined>;
+}
+
+/** Result returned by `useFetcher(...)`. */
+export interface FetcherResult<Out = unknown> {
+  state: "idle" | "submitting" | "loading";
+  data: Out | undefined;
+  error: string | null;
+  fieldErrors: Record<string, string>;
+  submit: (name: string, input?: unknown, opts?: ActionSubmitOptions) => Promise<ActionResult<Out>>;
+  load: <QOut = Out>(name: string, input?: unknown, opts?: { staleTime?: number }) => Promise<QOut | undefined>;
+  reset: () => void;
+}
+
+interface InternalQueryResult<Out = unknown> {
+  ok: boolean;
+  data?: Out;
+  error?: string;
+  fields?: Record<string, string>;
+  aborted?: boolean;
+}
+
+interface QueryCacheEntry {
+  data: unknown;
+  fetchedAt: number;
+}
+
+interface RouteCacheEntry {
+  url: string;
+  chain: string[];
+  dataByID: Record<string, unknown>;
+  params: Record<string, string>;
+  layoutKeys: Record<string, string>;
+  headByID: Record<string, ArcHead>;
+  fetchedAt: number;
+}
+
 /** State exposed to descendants of `<Form>` via `useFormState()`. */
 export interface FormState {
   pending: boolean;
@@ -234,6 +300,36 @@ interface PrefetchEntry {
 const PREFETCH_MAX_ENTRIES = 16;
 const PREFETCH_TTL_MS = 30_000;
 const PREFETCH_INTENT_DELAY_MS = 60;
+const ROUTE_CACHE_MAX_ENTRIES = 32;
+const QUERY_CACHE_MAX_ENTRIES = 64;
+const DEFAULT_GC_TIME_MS = 5 * 60_000;
+
+function encodeQueryParams(input: unknown): string {
+  if (input == null) return "";
+  if (input instanceof URLSearchParams) {
+    const entries = Array.from(input.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    const sorted = new URLSearchParams();
+    for (const [k, v] of entries) sorted.append(k, v);
+    return sorted.toString();
+  }
+  if (typeof input !== "object") return "";
+  const params = new URLSearchParams();
+  const obj = input as Record<string, unknown>;
+  for (const key of Object.keys(obj).sort()) {
+    const val = obj[key];
+    if (val === undefined || val === null) continue;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item !== undefined && item !== null) {
+          params.append(key, String(item));
+        }
+      }
+    } else {
+      params.append(key, String(val));
+    }
+  }
+  return params.toString();
+}
 
 function canPrefetchPath(to: string, currentUrl: string): string | null {
   if (!to || !to.startsWith("/") || to.startsWith("//") || to.startsWith("/\\")) return null;
@@ -265,8 +361,18 @@ interface RouterContextValue {
   depth: number;
   navigate: (to: string, opts?: NavigateOptions) => Promise<void>;
   prefetch: (to: string) => void;
-  revalidate: () => Promise<void>;
-  submitAction: <Out = unknown>(name: string, payload: unknown) => Promise<ActionResult<Out>>;
+  revalidate: (opts?: RevalidateOptions) => Promise<void>;
+  submitAction: <Out = unknown>(
+    name: string,
+    payload: unknown,
+    opts?: ActionSubmitOptions
+  ) => Promise<ActionResult<Out>>;
+  runQuery: <Out = unknown>(
+    name: string,
+    input?: unknown,
+    opts?: { signal?: AbortSignal; staleTime?: number; force?: boolean }
+  ) => Promise<InternalQueryResult<Out>>;
+  getCachedQuery: <Out = unknown>(name: string, input: unknown, staleTime: number) => { hit: true; data: Out } | { hit: false };
   subscribePendingActions: (listener: () => void) => () => void;
   getPendingActions: () => PendingAction[];
   setError: (error: ArcError | null) => void;
@@ -304,7 +410,7 @@ export interface DevTrace {
   defer(frame: DeferFrame, at?: number): void;
 }
 
-export type DevTraceKind = "document" | "navigation" | "revalidate" | "action" | "prefetch";
+export type DevTraceKind = "document" | "navigation" | "revalidate" | "action" | "query" | "prefetch";
 
 /**
  * What `@yarlson/arc/devtools` registers when it loads. ArcProvider uses it
@@ -719,11 +825,17 @@ export function ArcProvider({
   errorFallback,
   initialPayload,
   fetchImpl,
+  staleTime = 0,
+  gcTime = DEFAULT_GC_TIME_MS,
 }: {
   routes: RouteMap;
   errorFallback?: React.ComponentType<RouteErrorProps>;
   initialPayload?: InitPayload;
   fetchImpl?: typeof fetch;
+  /** Milliseconds a cached route is treated as fresh before background revalidation. Default: 0 (disabled). */
+  staleTime?: number;
+  /** Milliseconds a route remains eligible for stale-while-revalidate hits. Default: 300000 (5 min). */
+  gcTime?: number;
 }) {
   const fetchFn = useMemo(() => fetchImpl ?? globalThis.fetch.bind(globalThis), [fetchImpl]);
   const initStoreRef = useRef<DeferStore | null>(null);
@@ -790,9 +902,17 @@ export function ArcProvider({
 
   const pushDefer = useCallback(
     (store: DeferStore, req: DevTrace | null, frame: DeferFrame) => {
+      if (frame.kind === "defer" || !frame.ok) {
+        if (!frame.ok) {
+          routeCacheRef.current.delete(stateRef.current.url);
+        }
+      }
       const deliver = (f: DeferFrame) => {
         store.push(f);
         req?.defer(f);
+        if (!f.ok) {
+          routeCacheRef.current.delete(stateRef.current.url);
+        }
         const error = deferError(f);
         if (error) setError(error);
       };
@@ -852,22 +972,138 @@ export function ArcProvider({
   }, [pushDefer]);
 
   const prefetchCacheRef = useRef<Map<string, PrefetchEntry>>(new Map());
+  const routeCacheRef = useRef<Map<string, RouteCacheEntry>>(new Map());
+  const queryCacheRef = useRef<Map<string, QueryCacheEntry>>(new Map());
+  const seededInitialCacheRef = useRef(false);
+
+  if (!seededInitialCacheRef.current) {
+    seededInitialCacheRef.current = true;
+    if (staleTime > 0 && !state.routeError && state.chain.length > 0) {
+      routeCacheRef.current.set(state.url, {
+        url: state.url,
+        chain: state.chain,
+        dataByID: { ...state.dataByID },
+        params: { ...state.params },
+        layoutKeys: { ...state.layoutKeys },
+        headByID: { ...state.headByID },
+        fetchedAt: Date.now(),
+      });
+    }
+  }
+
   const clearPrefetchCache = useCallback(() => {
     for (const entry of prefetchCacheRef.current.values()) {
       if (!entry.attached) entry.abort.abort();
     }
     prefetchCacheRef.current.clear();
   }, []);
+
+  const clearAllClientState = useCallback(() => {
+    clearPrefetchCache();
+    routeCacheRef.current.clear();
+    queryCacheRef.current.clear();
+  }, [clearPrefetchCache]);
+
+  const checkClearCache = useCallback(
+    (res: Response): boolean => {
+      if (res.headers.get("x-arc-clear-cache") === "1") {
+        clearAllClientState();
+        return true;
+      }
+      return false;
+    },
+    [clearAllClientState]
+  );
+
+  const saveRouteCacheEntry = useCallback(
+    (entry: RouteCacheEntry) => {
+      if (staleTime <= 0) return;
+      const cache = routeCacheRef.current;
+      cache.delete(entry.url);
+      if (cache.size >= ROUTE_CACHE_MAX_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      cache.set(entry.url, entry);
+    },
+    [staleTime]
+  );
+
   useEffect(() => clearPrefetchCache, [clearPrefetchCache]);
 
-  const applyInitFrame = useCallback(
-    (
-      frame: InitPayload,
-      store: DeferStore,
-      history: HistoryUpdate,
-      hash = "",
-      routeError: ArcError | null = null
-    ) => {
+  const applyCachedRoute = useCallback(
+    (entry: RouteCacheEntry, history: HistoryUpdate, hash = "") => {
+      const prevHead = appliedHeadRef.current ?? resolveHead(stateRef.current.chain, stateRef.current.headByID);
+      const nextHead = resolveHead(entry.chain, entry.headByID);
+      applyHead(nextHead, prevHead);
+      appliedHeadRef.current = nextHead;
+      if (history !== "none" && typeof window !== "undefined" && window.history) {
+        if (history === "replace") {
+          window.history.replaceState(null, "", entry.url + hash);
+        } else {
+          window.history.pushState(null, "", entry.url + hash);
+        }
+        pendingHashRef.current = hash;
+      }
+      startTransition(() => {
+        setState((prev) => ({
+          url: entry.url,
+          chain: entry.chain,
+          dataByID: { ...entry.dataByID },
+          params: { ...entry.params },
+          layoutKeys: { ...entry.layoutKeys },
+          navigating: false,
+          pendingUrl: null,
+          error: null,
+          routeError: null,
+          buildError: prev.buildError,
+          dev: prev.dev,
+          headByID: { ...entry.headByID },
+          revision: prev.revision + 1,
+        }));
+      });
+    },
+    []
+  );
+
+  const snapshotFromInit = useCallback((frame: InitPayload, store: DeferStore): RouteCacheEntry => {
+    const prev = stateRef.current;
+    const reloaded = new Set((frame.matches ?? []).map((m) => m.id));
+    const active = new Set(frame.chain);
+    const nextData: Record<string, unknown> = {};
+    for (const id of frame.chain) {
+      if (id in prev.dataByID) nextData[id] = prev.dataByID[id];
+    }
+    for (const m of frame.matches ?? []) {
+      if (active.has(m.id)) nextData[m.id] = reviveData(m.data, store);
+    }
+    const nextHeadByID: Record<string, ArcHead> = {};
+    for (const id of frame.chain) {
+      if (frame.heads !== undefined && id in frame.heads) {
+        nextHeadByID[id] = frame.heads[id];
+      } else if ((frame.heads === undefined || !reloaded.has(id)) && id in prev.headByID) {
+        nextHeadByID[id] = prev.headByID[id];
+      }
+    }
+    return {
+      url: frame.url,
+      chain: frame.chain,
+      dataByID: nextData,
+      params: { ...(frame.params ?? {}) },
+      layoutKeys: { ...(frame.layoutKeys ?? {}) },
+      headByID: nextHeadByID,
+      fetchedAt: Date.now(),
+    };
+  }, []);
+
+      const applyInitFrame = useCallback(
+        (
+          frame: InitPayload,
+          store: DeferStore,
+          history: HistoryUpdate,
+          hash = "",
+          routeError: ArcError | null = null
+        ) => {
       const reloaded = new Set((frame.matches ?? []).map((m) => m.id));
       const activeRouteError = routeError?.route ? routeError : null;
       const errIdx = activeRouteError?.route ? frame.chain.indexOf(activeRouteError.route) : -1;
@@ -1007,6 +1243,9 @@ export function ArcProvider({
         try {
           const res = await fetchFn(path, { headers, signal: controller.signal });
           if (controller.signal.aborted) return;
+          if (checkClearCache(res)) {
+            deleteIfCurrent();
+          }
           req?.update({ status: res.status });
           if (!isNDJSONResponse(res)) {
             const error = await responseError(res);
@@ -1077,13 +1316,13 @@ export function ArcProvider({
         }
       })();
     },
-    [fetchFn, trace]
+    [checkClearCache, fetchFn, trace]
   );
 
   const navigate = useCallback(
     async (
       to: string,
-      opts?: NavigateOptions & { fromPopState?: boolean; revalidate?: boolean }
+      opts?: NavigateOptions & { fromPopState?: boolean; revalidate?: boolean; only?: string[] }
     ): Promise<void> => {
       navAbortRef.current?.abort();
       const isReval = Boolean(opts?.revalidate);
@@ -1114,27 +1353,58 @@ export function ArcProvider({
         }
       };
 
-      setState((prev) => ({
-        ...prev,
-        navigating: true,
-        pendingUrl: isReval ? null : to,
-      }));
-
-      const headers: Record<string, string> = {
-        Accept: "application/x-ndjson",
-      };
-      const loadedHeader = isReval ? "" : buildLoadedHeader(stateRef.current);
-      if (loadedHeader) {
-        headers["X-Arc-Loaded"] = loadedHeader;
-      }
       const hashIndex = to.indexOf("#");
       const path = hashIndex === -1 ? to : to.slice(0, hashIndex);
       const hash = hashIndex === -1 ? "" : to.slice(hashIndex);
       const history: HistoryUpdate =
         opts?.fromPopState || isReval ? "none" : opts?.replace ? "replace" : "push";
 
+      // Check client SWR route cache (opt-in via staleTime > 0).
+      let backgroundSWR = false;
+      let swrNavSeq = 0;
+      if (!isReval && staleTime > 0) {
+        const cachedRoute = routeCacheRef.current.get(path);
+        if (cachedRoute) {
+          const age = Date.now() - cachedRoute.fetchedAt;
+          if (age >= gcTime) {
+            routeCacheRef.current.delete(path);
+          } else if (age < staleTime) {
+            routeCacheRef.current.delete(path);
+            routeCacheRef.current.set(path, cachedRoute);
+            markCommitted();
+            applyCachedRoute(cachedRoute, history, hash);
+            return;
+          } else {
+            // Stale-while-revalidate: render cached route immediately, then refresh in background.
+            markCommitted();
+            swrNavSeq = navSeqRef.current;
+            applyCachedRoute(cachedRoute, history, hash);
+            backgroundSWR = true;
+          }
+        }
+      }
+
+      if (!backgroundSWR) {
+        setState((prev) => ({
+          ...prev,
+          navigating: true,
+          pendingUrl: isReval ? null : to,
+        }));
+      }
+
+      const headers: Record<string, string> = {
+        Accept: "application/x-ndjson",
+      };
+      const loadedHeader = isReval || backgroundSWR ? "" : buildLoadedHeader(stateRef.current);
+      if (loadedHeader) {
+        headers["X-Arc-Loaded"] = loadedHeader;
+      }
+      if (opts?.only && opts.only.length > 0) {
+        headers["X-Arc-Only"] = opts.only.join(",");
+      }
+
       // Check bounded prefetch cache (supports both completed and in-flight prefetches).
-      if (!isReval) {
+      if (!isReval && !backgroundSWR) {
         const cached = prefetchCacheRef.current.get(path);
         if (
           cached &&
@@ -1170,23 +1440,32 @@ export function ArcProvider({
             }
             if (cached.init) {
               markCommitted();
+              const snap = snapshotFromInit(cached.init, cached.store);
               applyInitFrame(cached.init, cached.store, history, hash);
+              let hadDeferErr = false;
               cached.callbacks = {
                 onInit: () => {},
                 onRedirect: () => {},
                 onError: () => {},
                 onDefer: (f, s) => {
+                  if (!f.ok) hadDeferErr = true;
                   if (!controller.signal.aborted) pushDefer(s, null, f);
                 },
               };
               await cached.done;
+              if (!controller.signal.aborted && !hadDeferErr) {
+                saveRouteCacheEntry({ ...snap, fetchedAt: Date.now() });
+              }
               return;
             }
             // Still in flight: attach callbacks to stream without a second HTTP request.
+            let pendingSnap: RouteCacheEntry | null = null;
+            let hadDeferErr = false;
             cached.callbacks = {
               onInit: (init, s) => {
                 if (!controller.signal.aborted) {
                   markCommitted();
+                  pendingSnap = snapshotFromInit(init, s);
                   applyInitFrame(init, s, history, hash);
                 }
               },
@@ -1203,10 +1482,14 @@ export function ArcProvider({
                 }
               },
               onDefer: (f, s) => {
+                if (!f.ok) hadDeferErr = true;
                 if (!controller.signal.aborted) pushDefer(s, null, f);
               },
             };
             await cached.done;
+            if (pendingSnap && !controller.signal.aborted && !hadDeferErr) {
+              saveRouteCacheEntry({ ...(pendingSnap as RouteCacheEntry), fetchedAt: Date.now() });
+            }
             return;
           } finally {
             controller.signal.removeEventListener("abort", onAbort);
@@ -1214,7 +1497,11 @@ export function ArcProvider({
         }
       }
 
-      const req = trace(isReval ? "revalidate" : "navigation", to);
+      const canApplyCurrent = () =>
+        backgroundSWR ? !controller.signal.aborted && swrNavSeq === navSeqRef.current : canApply();
+      const effectiveHistory: HistoryUpdate = backgroundSWR ? "none" : history;
+
+      const req = trace(isReval || backgroundSWR ? "revalidate" : "navigation", to);
       const markAborted = () => {
         if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
       };
@@ -1225,17 +1512,21 @@ export function ArcProvider({
           markAborted();
           return;
         }
+        const clearedCache = checkClearCache(res);
         req?.update({ status: res.status });
         if (!isNDJSONResponse(res)) {
           const error = await responseError(res);
           req?.update({ end: performance.now(), error: error.message });
-          if (canApply()) {
+          if (canApplyCurrent()) {
             if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
             setError(error);
           }
           return;
         }
         const navStore = new DeferStore();
+        let pendingSnap: RouteCacheEntry | null = null;
+        let hadDeferErr = false;
+        let hadRouteErr = false;
         await readNDJSON(res, (frame) => {
           if (controller.signal.aborted) {
             markAborted();
@@ -1243,18 +1534,19 @@ export function ArcProvider({
           }
           if (frame.kind === "redirect" && typeof frame.location === "string") {
             req?.update({ end: performance.now(), result: { redirect: frame.location } });
-            if (canApply()) {
+            if (canApplyCurrent()) {
               void navigate(frame.location, { replace: true });
             }
             return;
           }
           if (frame.kind === "error") {
+            hadRouteErr = true;
             const error = frameError(frame, res.status);
             req?.update({ end: performance.now(), error: error.message });
-            if (!canApply()) return;
+            if (!canApplyCurrent()) return;
             if (Array.isArray(frame.chain) && typeof frame.url === "string") {
-              markCommitted();
-              applyInitFrame(frame as unknown as InitPayload, navStore, history, hash, error);
+              if (!backgroundSWR) markCommitted();
+              applyInitFrame(frame as unknown as InitPayload, navStore, effectiveHistory, hash, error);
             } else {
               if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
               setError(error);
@@ -1264,17 +1556,23 @@ export function ArcProvider({
           if (frame.kind === "init") {
             const init = frame as unknown as InitPayload;
             req?.update({ end: performance.now(), loaders: init.dev?.timingMs });
-            if (!canApply()) return;
-            markCommitted();
-            applyInitFrame(init, navStore, history, hash);
+            if (!canApplyCurrent()) return;
+            if (!backgroundSWR) markCommitted();
+            pendingSnap = snapshotFromInit(init, navStore);
+            applyInitFrame(init, navStore, effectiveHistory, hash);
             return;
           }
           if (frame.kind === "defer") {
-            if (!isReval || (appliedReval && canApply())) {
-              pushDefer(navStore, req, frame as unknown as DeferFrame);
+            const df = frame as unknown as DeferFrame;
+            if (!df.ok) hadDeferErr = true;
+            if ((!isReval && !backgroundSWR) || ((appliedReval || backgroundSWR) && canApplyCurrent())) {
+              pushDefer(navStore, req, df);
             }
           }
         });
+        if (pendingSnap && !controller.signal.aborted && !hadDeferErr && !hadRouteErr && !clearedCache) {
+          saveRouteCacheEntry({ ...(pendingSnap as RouteCacheEntry), fetchedAt: Date.now() });
+        }
       } catch (err: unknown) {
         if ((err as { name?: string })?.name === "AbortError") {
           markAborted();
@@ -1282,19 +1580,117 @@ export function ArcProvider({
         }
         const message = err instanceof Error ? err.message : String(err);
         req?.update({ end: performance.now(), error: message });
-        if (canApply()) {
+        if (canApplyCurrent()) {
           if (isReval) appliedUpdateSeqRef.current = myUpdateSeq;
           setError({ message });
         }
       }
     },
-    [applyInitFrame, fetchFn, pushDefer, setError, trace]
+    [applyCachedRoute, applyInitFrame, checkClearCache, fetchFn, gcTime, pushDefer, saveRouteCacheEntry, setError, snapshotFromInit, staleTime, trace]
   );
 
-  const revalidate = useCallback(() => {
-    clearPrefetchCache();
-    return navigate(stateRef.current.url, { revalidate: true });
-  }, [clearPrefetchCache, navigate]);
+  const revalidate = useCallback(
+    (opts?: RevalidateOptions) => {
+      clearPrefetchCache();
+      if (opts?.only && opts.only.length > 0) {
+        routeCacheRef.current.delete(stateRef.current.url);
+      } else {
+        routeCacheRef.current.clear();
+      }
+      return navigate(stateRef.current.url, { revalidate: true, only: opts?.only });
+    },
+    [clearPrefetchCache, navigate]
+  );
+
+  const getCachedQuery = useCallback(
+    <Out = unknown,>(name: string, input: unknown, queryStaleTime: number): { hit: true; data: Out } | { hit: false } => {
+      if (queryStaleTime <= 0) return { hit: false };
+      const qs = encodeQueryParams(input);
+      const cacheKey = qs ? `${name}?${qs}` : name;
+      const cached = queryCacheRef.current.get(cacheKey);
+      if (!cached) return { hit: false };
+      if (Date.now() - cached.fetchedAt >= queryStaleTime) {
+        queryCacheRef.current.delete(cacheKey);
+        return { hit: false };
+      }
+      queryCacheRef.current.delete(cacheKey);
+      queryCacheRef.current.set(cacheKey, cached);
+      return { hit: true, data: cached.data as Out };
+    },
+    []
+  );
+
+  const runQuery = useCallback(
+    async <Out = unknown,>(
+      name: string,
+      input?: unknown,
+      opts?: { signal?: AbortSignal; staleTime?: number; force?: boolean }
+    ): Promise<InternalQueryResult<Out>> => {
+      const qs = encodeQueryParams(input);
+      const cacheKey = qs ? `${name}?${qs}` : name;
+      const queryStaleTime = opts?.staleTime ?? 0;
+      if (!opts?.force && queryStaleTime > 0) {
+        const hit = getCachedQuery<Out>(name, input, queryStaleTime);
+        if (hit.hit) {
+          return { ok: true, data: hit.data };
+        }
+      }
+
+      const url = `/_arc/query/${encodeURIComponent(name)}${qs ? `?${qs}` : ""}`;
+      const req = trace("query", qs ? `${name}?${qs}` : name);
+      try {
+        const res = await fetchFn(url, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          signal: opts?.signal,
+        });
+        const cleared = checkClearCache(res);
+        req?.update({ status: res.status });
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!contentType.includes("application/json")) {
+          const text = (await res.text()).trim();
+          const error = text || res.statusText || "query failed";
+          req?.update({ end: performance.now(), error });
+          return { ok: false, error };
+        }
+        const body = (await res.json()) as {
+          ok?: boolean;
+          data?: Out;
+          error?: string;
+          fields?: Record<string, string>;
+          dev?: ArcError;
+        };
+        if (!res.ok || !body.ok) {
+          const error = body.error || res.statusText || "query failed";
+          req?.update({ end: performance.now(), error });
+          if (body.dev) {
+            setError({ ...body.dev, status: res.status });
+          }
+          return { ok: false, error, fields: body.fields };
+        }
+        req?.update({ end: performance.now(), result: body.data });
+        if (!cleared) {
+          const cache = queryCacheRef.current;
+          cache.delete(cacheKey);
+          if (cache.size >= QUERY_CACHE_MAX_ENTRIES) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey !== undefined) cache.delete(oldestKey);
+          }
+          cache.set(cacheKey, { data: body.data, fetchedAt: Date.now() });
+        }
+        return { ok: true, data: body.data };
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name === "AbortError") {
+          if (req && !req.ended) req.update({ end: performance.now(), error: "aborted" });
+          return { ok: false, aborted: true };
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        req?.update({ end: performance.now(), error: message });
+        return { ok: false, error: message };
+      }
+    },
+    [checkClearCache, fetchFn, getCachedQuery, setError, trace]
+  );
 
   // Under `arc dev`, reload loader data after each rebuild. A page that missed
   // the reload event (for example while offline) sees a newer generation on
@@ -1312,6 +1708,7 @@ export function ArcProvider({
       const shown = stateRef.current.dev?.generation;
       const newer = msg.type === "hello" && Boolean(shown && msg.generation && msg.generation !== shown);
       if (msg.type === "reload" || newer) {
+        clearAllClientState();
         setState((prev) => ({ ...prev, buildError: null }));
         void revalidate();
       }
@@ -1321,7 +1718,7 @@ export function ArcProvider({
       if (events.readyState === EventSource.CLOSED) events.close();
     };
     return () => events.close();
-  }, [devMode, revalidate]);
+  }, [clearAllClientState, devMode, revalidate]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -1344,7 +1741,11 @@ export function ArcProvider({
   }, [navigate]);
 
   const submitAction = useCallback(
-    async <Out = unknown,>(name: string, payload: unknown): Promise<ActionResult<Out>> => {
+    async <Out = unknown,>(
+      name: string,
+      payload: unknown,
+      opts?: ActionSubmitOptions
+    ): Promise<ActionResult<Out>> => {
       const isFormData = typeof FormData !== "undefined" && payload instanceof FormData;
       const isFormParams = payload instanceof URLSearchParams;
       const req = trace("action", name, payload);
@@ -1362,6 +1763,11 @@ export function ArcProvider({
         Accept: "application/x-ndjson",
         "X-Arc-Route": stateRef.current.url,
       };
+      if (opts?.revalidate === false || (Array.isArray(opts?.revalidate) && opts.revalidate.length === 0)) {
+        headers["X-Arc-Revalidate"] = "none";
+      } else if (Array.isArray(opts?.revalidate) && opts.revalidate.length > 0) {
+        headers["X-Arc-Only"] = opts.revalidate.join(",");
+      }
       let body: BodyInit;
       if (isFormData) {
         // Let fetch set the multipart boundary Content-Type header.
@@ -1380,6 +1786,7 @@ export function ArcProvider({
           headers,
           body,
         });
+        const clearedCache = checkClearCache(res);
         req?.update({ status: res.status });
 
         if (!isNDJSONResponse(res)) {
@@ -1393,6 +1800,8 @@ export function ArcProvider({
         let actionResult: ActionResult<Out> = { ok: res.ok };
         let pendingRedirect: string | null = null;
         let sawInitOrRedirect = false;
+        let pendingSnap: RouteCacheEntry | null = null;
+        let hadDeferErr = false;
 
         await readNDJSON(res, (frame) => {
           if (frame.kind === "action") {
@@ -1413,6 +1822,9 @@ export function ArcProvider({
             }
             if (typeof frame.redirect === "string" && frame.redirect !== "") {
               pendingRedirect = frame.redirect;
+            }
+            if (actionResult.ok) {
+              routeCacheRef.current.clear();
             }
             return;
           }
@@ -1454,16 +1866,23 @@ export function ArcProvider({
               appliedRouteUpdate = true;
               const init = frame as unknown as InitPayload;
               req?.update({ loaders: init.dev?.timingMs });
+              pendingSnap = snapshotFromInit(init, revalStore);
               applyInitFrame(init, revalStore, init.url !== stateRef.current.url ? "push" : "none");
             }
             return;
           }
           if (frame.kind === "defer") {
+            const df = frame as unknown as DeferFrame;
+            if (!df.ok) hadDeferErr = true;
             if (appliedRouteUpdate && canApplyRouteUpdate()) {
-              pushDefer(revalStore, req, frame as unknown as DeferFrame);
+              pushDefer(revalStore, req, df);
             }
           }
         });
+
+        if (pendingSnap && !hadDeferErr && !clearedCache) {
+          saveRouteCacheEntry({ ...(pendingSnap as RouteCacheEntry), fetchedAt: Date.now() });
+        }
 
         if (pendingRedirect && !sawInitOrRedirect && canApplyRouteUpdate()) {
           appliedUpdateSeqRef.current = myUpdateSeq;
@@ -1480,7 +1899,7 @@ export function ArcProvider({
         notifyPendingActions(pendingActionsRef.current.filter((a) => a.id !== actionID));
       }
     },
-    [applyInitFrame, clearPrefetchCache, fetchFn, navigate, notifyPendingActions, pushDefer, setError, trace]
+    [applyInitFrame, checkClearCache, clearPrefetchCache, fetchFn, navigate, notifyPendingActions, pushDefer, saveRouteCacheEntry, setError, snapshotFromInit, trace]
   );
 
   const rootID = state.chain[0];
@@ -1498,6 +1917,8 @@ export function ArcProvider({
     prefetch,
     revalidate,
     submitAction,
+    runQuery,
+    getCachedQuery,
     subscribePendingActions,
     getPendingActions,
     setError,
@@ -1675,14 +2096,14 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
   }, []);
 
   const submit = useCallback(
-    async (input: In | FormData) => {
+    async (input: In | FormData, opts?: ActionSubmitOptions) => {
       const seq = ++seqRef.current;
       inFlightRef.current++;
       setPending(true);
       setError(null);
       setFieldErrors({});
       try {
-        const res = await ctx.submitAction<Out>(name, input);
+        const res = await ctx.submitAction<Out>(name, input, opts);
         if (seq === seqRef.current) {
           if (!res.ok) {
             setError(res.error ?? "action failed");
@@ -1707,6 +2128,182 @@ export function useAction<In = Record<string, unknown>, Out = unknown>(name: str
   return { submit, pending, error, fieldErrors, data, reset };
 }
 
+/**
+ * Fetches a typed read-only server query (`GET /_arc/query/{name}`).
+ * Re-fetches when the serialized query parameters change and aborts stale requests.
+ */
+export function useQuery<In = Record<string, unknown>, Out = unknown>(
+  name: string,
+  input?: In,
+  opts?: QueryOptions
+): QueryResult<Out> {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useQuery must be called inside ArcProvider");
+
+  const enabled = opts?.enabled ?? true;
+  const staleTime = opts?.staleTime ?? 0;
+  const qs = encodeQueryParams(input);
+  const inputRef = useRef(input);
+  inputRef.current = input;
+
+  const initialHit = enabled ? ctx.getCachedQuery<Out>(name, input, staleTime) : { hit: false as const };
+  const [data, setData] = useState<Out | undefined>(() => (initialHit.hit ? initialHit.data : undefined));
+  const [error, setError] = useState<string | null>(null);
+  const [fields, setFields] = useState<Record<string, string>>({});
+  const [fetching, setFetching] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const seqRef = useRef(0);
+
+  const execute = useCallback(
+    async (force: boolean): Promise<Out | undefined> => {
+      abortRef.current?.abort();
+      if (!force && staleTime > 0) {
+        const hit = ctx.getCachedQuery<Out>(name, inputRef.current, staleTime);
+        if (hit.hit) {
+          seqRef.current++;
+          setData(hit.data);
+          setError(null);
+          setFields({});
+          setFetching(false);
+          return hit.data;
+        }
+      }
+      const seq = ++seqRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setFetching(true);
+      setError(null);
+      setFields({});
+      const res = await ctx.runQuery<Out>(name, inputRef.current, {
+        signal: controller.signal,
+        staleTime,
+        force,
+      });
+      if (seq !== seqRef.current || res.aborted) {
+        return undefined;
+      }
+      setFetching(false);
+      if (!res.ok) {
+        setError(res.error ?? "query failed");
+        setFields(res.fields ?? {});
+        return undefined;
+      }
+      setData(res.data);
+      setError(null);
+      setFields({});
+      return res.data;
+    },
+    [ctx, name, staleTime]
+  );
+
+  useEffect(() => {
+    if (!enabled) {
+      abortRef.current?.abort();
+      setFetching(false);
+      return;
+    }
+    void execute(false);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [enabled, execute, qs]);
+
+  const refetch = useCallback(() => execute(true), [execute]);
+
+  return {
+    data,
+    error,
+    fields,
+    loading: fetching && data === undefined,
+    fetching,
+    refetch,
+  };
+}
+
+/**
+ * Independent, non-navigating mutation and query runner (for inline toggles,
+ * deletes, combobox loads, and concurrent row operations).
+ */
+export function useFetcher<Out = unknown>(): FetcherResult<Out> {
+  const ctx = useContext(RouterContext);
+  if (!ctx) throw new Error("useFetcher must be called inside ArcProvider");
+
+  const [state, setState] = useState<"idle" | "submitting" | "loading">("idle");
+  const [data, setData] = useState<Out | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const seqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  const reset = useCallback(() => {
+    abortRef.current?.abort();
+    seqRef.current++;
+    setState("idle");
+    setData(undefined);
+    setError(null);
+    setFieldErrors({});
+  }, []);
+
+  const submit = useCallback(
+    async (name: string, input?: unknown, opts?: ActionSubmitOptions): Promise<ActionResult<Out>> => {
+      const seq = ++seqRef.current;
+      setState("submitting");
+      setError(null);
+      setFieldErrors({});
+      const res = await ctx.submitAction<Out>(name, input ?? {}, opts);
+      if (seq === seqRef.current) {
+        setState("idle");
+        if (!res.ok) {
+          setError(res.error ?? "action failed");
+          setFieldErrors(res.fields ?? {});
+        } else {
+          setData(res.data);
+          setError(null);
+          setFieldErrors({});
+        }
+      }
+      return res;
+    },
+    [ctx]
+  );
+
+  const load = useCallback(
+    async <QOut = Out,>(name: string, input?: unknown, opts?: { staleTime?: number }): Promise<QOut | undefined> => {
+      abortRef.current?.abort();
+      const seq = ++seqRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setState("loading");
+      setError(null);
+      setFieldErrors({});
+      const res = await ctx.runQuery<QOut>(name, input, {
+        signal: controller.signal,
+        staleTime: opts?.staleTime,
+      });
+      if (seq !== seqRef.current || res.aborted) {
+        return undefined;
+      }
+      setState("idle");
+      if (!res.ok) {
+        setError(res.error ?? "query failed");
+        setFieldErrors(res.fields ?? {});
+        return undefined;
+      }
+      setData(res.data as unknown as Out);
+      setError(null);
+      setFieldErrors({});
+      return res.data;
+    },
+    [ctx]
+  );
+
+  return { state, data, error, fieldErrors, submit, load, reset };
+}
+
+export type QueryMap = Record<string, { input: unknown; output: unknown }>;
+
 export type ActionMap = Record<string, { input: unknown; output: unknown }>;
 
 /** A path that matches `P`, optionally followed by a query string or fragment. */
@@ -1725,11 +2322,13 @@ export type FormProps<Out = unknown> = Omit<
   action: string;
   onResult?: (res: ActionResult<Out>) => void;
   resetOnSuccess?: boolean;
+  /** Pass `false` to skip revalidation, or a list of route IDs to revalidate selectively. */
+  revalidate?: boolean | string[];
 };
 
 /**
- * Creates strongly typed route and action hooks bound to your generated
- * `ArcRoutes`, `ArcActions`, `ArcParams`, and `ArcPath` types from `arc.gen.ts`.
+ * Creates strongly typed route, action, and query hooks bound to your generated
+ * `ArcRoutes`, `ArcActions`, `ArcParams`, `ArcPath`, and `ArcQueries` types from `arc.gen.ts`.
  */
 export function createTypedHooks<
   TRoutes extends object,
@@ -1739,6 +2338,10 @@ export function createTypedHooks<
     Record<string, string>
   >,
   TPath extends string = string,
+  TQueries extends { [K in keyof TQueries]: { input: unknown; output: unknown } } = Record<
+    string,
+    { input: unknown; output: unknown }
+  >,
 >() {
   return {
     useLoaderData<K extends keyof TRoutes & string>(routeID?: K): TRoutes[K] {
@@ -1746,6 +2349,13 @@ export function createTypedHooks<
     },
     useAction<K extends keyof TActions & string>(name: K) {
       return useAction<TActions[K]["input"], TActions[K]["output"]>(name);
+    },
+    useQuery<K extends keyof TQueries & string>(
+      name: K,
+      input?: TQueries[K]["input"],
+      opts?: QueryOptions
+    ): QueryResult<TQueries[K]["output"]> {
+      return useQuery<TQueries[K]["input"], TQueries[K]["output"]>(name, input, opts);
     },
     useParams<K extends keyof TParams & string>(routeID: K): TParams[K] {
       return useParams(routeID) as TParams[K];
@@ -1870,6 +2480,7 @@ export function Form<Out = unknown>({
   action,
   onResult,
   resetOnSuccess,
+  revalidate,
   onSubmit,
   children,
   ...rest
@@ -1915,7 +2526,7 @@ export function Form<Out = unknown>({
         setError(null);
         setFieldErrors({});
         void ctx
-          .submitAction<Out>(action, payload)
+          .submitAction<Out>(action, payload, revalidate !== undefined ? { revalidate } : undefined)
           .then((res) => {
             if (seq === seqRef.current) {
               if (res.ok) {

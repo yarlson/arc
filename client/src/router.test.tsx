@@ -29,12 +29,14 @@ import {
   defineRoutes,
   reviveData,
   useAction,
+  useFetcher,
   useFormState,
   useLoaderData,
   useNavigation,
   useParams,
   usePendingActions,
   usePrefetch,
+  useQuery,
 } from "./index";
 import { createTypedHooks } from "./index";
 import { useRouterInternals } from "./router";
@@ -2934,5 +2936,308 @@ describe("rich head, TitleTemplate, and managed head tags", () => {
     suspendedOnce = true;
     releaseSuspend();
     await app.unmount();
+  });
+});
+
+describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cache, and cache purge", () => {
+  test("useQuery fetches typed GET query, encodes sorted params, aborts stale fetches, and respects enabled/staleTime/refetch", async () => {
+    const requests: string[] = [];
+    const aborts: string[] = [];
+    const gates: Record<string, (res: Response) => void> = {};
+
+    function SearchPage() {
+      const [q, setQ] = useState("a");
+      const [enabled, setEnabled] = useState(true);
+      const res = useQuery<{ q: string; tags?: string[] }, { items: string[] }>(
+        "users.search",
+        { tags: ["go", "react"], q },
+        { enabled, staleTime: 60_000 }
+      );
+      return (
+        <div>
+          <span data-testid="loading">{String(res.loading)}</span>
+          <span data-testid="fetching">{String(res.fetching)}</span>
+          <span data-testid="data">{res.data ? res.data.items.join(",") : "none"}</span>
+          <span data-testid="error">{res.error ?? "none"}</span>
+          <button data-testid="set-b" onClick={() => setQ("b")}>B</button>
+          <button data-testid="set-a" onClick={() => setQ("a")}>A</button>
+          <button data-testid="disable" onClick={() => setEnabled(false)}>Disable</button>
+          <button data-testid="refetch" onClick={() => void res.refetch()}>Refetch</button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requests.push(url);
+      init?.signal?.addEventListener("abort", () => aborts.push(url));
+      if (url.includes("q=b")) {
+        return new Response(JSON.stringify({ ok: true, data: { items: ["bob"] } }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (requests.filter((u) => u === url).length === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          gates[url] = resolve;
+          init?.signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }))
+          );
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, data: { items: ["ada-2"] } }), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ search: SearchPage })}
+        initialPayload={{ url: "/search", chain: ["search"], matches: [{ id: "search", data: {} }] }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    const urlA = "/_arc/query/users.search?q=a&tags=go&tags=react";
+    expect(requests).toEqual([urlA]);
+    expect(app.text("loading")).toBe("true");
+
+    // Switching q=a -> q=b aborts the in-flight q=a request and loads q=b.
+    await app.click("set-b");
+    await flush();
+    expect(aborts).toEqual([urlA]);
+    expect(app.text("data")).toBe("bob");
+    expect(app.text("loading")).toBe("false");
+
+    // Switching back to q=a fetches (aborted q=a was never cached), then switching to q=b hits fresh staleTime cache (no new fetch).
+    await app.click("set-a");
+    await flush();
+    expect(app.text("data")).toBe("ada-2");
+
+    const beforeHit = requests.length;
+    await app.click("set-b");
+    await flush();
+    expect(requests.length).toBe(beforeHit);
+    expect(app.text("data")).toBe("bob");
+
+    // Explicit refetch() bypasses staleTime cache.
+    await app.click("refetch");
+    await flush();
+    expect(requests.length).toBe(beforeHit + 1);
+
+    await app.unmount();
+  });
+
+  test("useFetcher runs concurrent non-navigating actions/queries and supports opt-out and scoped revalidation", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+
+    function Page() {
+      const f1 = useFetcher<{ id: string }>();
+      const f2 = useFetcher<{ label: string }>();
+      const nav = useNavigation();
+      return (
+        <div>
+          <span data-testid="navigating">{String(nav.navigating)}</span>
+          <span data-testid="f1">{f1.state}:{f1.data?.id ?? ""}:{f1.error ?? ""}</span>
+          <span data-testid="f2">{f2.state}:{f2.data?.label ?? ""}</span>
+          <button
+            data-testid="submit-none"
+            onClick={() => void f1.submit("tasks.toggle", { id: "1" }, { revalidate: false })}
+          >
+            Toggle No Reval
+          </button>
+          <button
+            data-testid="submit-only"
+            onClick={() => void f1.submit("tasks.toggle", { id: "2" }, { revalidate: ["tasks"] })}
+          >
+            Toggle Scoped
+          </button>
+          <button data-testid="load-q" onClick={() => void f2.load("labels.get", { id: "1" })}>
+            Load
+          </button>
+          <button data-testid="reval-only" onClick={() => void nav.revalidate({ only: ["tasks"] })}>
+            Reval Only
+          </button>
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seenHeaders.push(hdrs);
+      if (url.startsWith("/_arc/query/")) {
+        return new Response(JSON.stringify({ ok: true, data: { label: "Urgent" } }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("/_arc/action/")) {
+        if (hdrs["X-Arc-Revalidate"] === "none") {
+          return ndjson({ kind: "action", ok: true, data: { id: "1" } });
+        }
+        return ndjson(
+          { kind: "action", ok: true, data: { id: "2" } },
+          { kind: "init", url: "/tasks", chain: ["root", "tasks"], matches: [{ id: "tasks", data: {} }] }
+        );
+      }
+      return ndjson({ kind: "init", url: "/tasks", chain: ["root", "tasks"], matches: [{ id: "tasks", data: {} }] });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: () => <Outlet />, tasks: Page })}
+        initialPayload={{
+          url: "/tasks",
+          chain: ["root", "tasks"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "tasks", data: {} },
+          ],
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    await app.click("submit-none");
+    await flush();
+    expect(seenHeaders[0]["X-Arc-Revalidate"]).toBe("none");
+    expect(app.text("f1")).toBe("idle:1:");
+    expect(app.text("navigating")).toBe("false");
+
+    await app.click("submit-only");
+    await flush();
+    expect(seenHeaders[1]["X-Arc-Only"]).toBe("tasks");
+    expect(app.text("f1")).toBe("idle:2:");
+
+    await app.click("load-q");
+    await flush();
+    expect(app.text("f2")).toBe("idle:Urgent");
+
+    await app.click("reval-only");
+    await flush();
+    expect(seenHeaders[3]["X-Arc-Only"]).toBe("tasks");
+
+    await app.unmount();
+  });
+
+  test("SWR route cache serves fresh hits immediately, revalidates stale hits in background, and X-Arc-Clear-Cache purges all caches", async () => {
+    let pageBFetches = 0;
+    let queryFetches = 0;
+    let now = 1_000;
+    const origNow = Date.now;
+    Date.now = () => now;
+
+    function Root() {
+      const logout = useAction("auth.logout");
+      const q = useQuery<Record<string, never>, { who: string }>("me", {}, { staleTime: 60_000 });
+      return (
+        <div>
+          <span data-testid="who">{q.data?.who ?? "none"}</span>
+          <Link data-testid="go-a" to="/a">A</Link>
+          <Link data-testid="go-b" to="/b">B</Link>
+          <button data-testid="logout" onClick={() => void logout.submit({}, { revalidate: false })}>Logout</button>
+          <button data-testid="refetch-me" onClick={() => void q.refetch()}>RefetchMe</button>
+          <Outlet />
+        </div>
+      );
+    }
+    function PageA() {
+      const d = useLoaderData<{ v: string }>();
+      return <span data-testid="content">A:{d.v}</span>;
+    }
+    function PageB() {
+      const d = useLoaderData<{ v: string }>();
+      return <span data-testid="content">B:{d.v}</span>;
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/_arc/query/me")) {
+        queryFetches++;
+        return new Response(JSON.stringify({ ok: true, data: { who: `user-${queryFetches}` } }), {
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/_arc/action/auth.logout") {
+        return new Response(JSON.stringify({ kind: "action", ok: true }) + "\n", {
+          headers: {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "X-Arc-Clear-Cache": "1",
+          },
+        });
+      }
+      if (url === "/b") {
+        pageBFetches++;
+        return ndjson({
+          kind: "init",
+          url: "/b",
+          chain: ["root", "b"],
+          matches: [{ id: "b", data: { v: `b${pageBFetches}` } }],
+        });
+      }
+      return ndjson({
+        kind: "init",
+        url: "/a",
+        chain: ["root", "a"],
+        matches: [{ id: "a", data: { v: "a-fresh" } }],
+      });
+    }) as typeof fetch;
+
+    try {
+      const app = await mount(
+        <ArcProvider
+          staleTime={5_000}
+          gcTime={60_000}
+          routes={defineRoutes({ root: Root, a: PageA, b: PageB })}
+          initialPayload={{
+            url: "/a",
+            chain: ["root", "a"],
+            matches: [
+              { id: "root", data: {} },
+              { id: "a", data: { v: "a0" } },
+            ],
+          }}
+          fetchImpl={mockFetch}
+        />
+      );
+      await flush();
+      expect(app.text("who")).toBe("user-1");
+
+      // 1. First visit to /b fetches (b1).
+      await app.click("go-b");
+      await flush();
+      expect(app.text("content")).toBe("B:b1");
+      expect(pageBFetches).toBe(1);
+
+      // 2. Back to /a within staleTime (5s) -> instant cache hit (a0), no fetch.
+      now += 1_000;
+      await app.click("go-a");
+      expect(app.text("content")).toBe("A:a0");
+
+      // 3. Return to /b within staleTime -> instant fresh cache hit (b1), STILL 1 fetch!
+      now += 1_000;
+      await app.click("go-b");
+      expect(app.text("content")).toBe("B:b1");
+      expect(pageBFetches).toBe(1);
+
+      // 4. Advance past staleTime (5s) but inside gcTime (60s) -> navigate to /a then /b -> SWR serves b1 then updates to b2!
+      await app.click("go-a");
+      now += 10_000;
+      await app.click("go-b");
+      await flush();
+      expect(pageBFetches).toBe(2);
+      expect(app.text("content")).toBe("B:b2");
+
+      // 5. Logout returns X-Arc-Clear-Cache: 1 -> purges route SWR cache AND query cache!
+      await app.click("logout");
+      await flush();
+      await app.click("go-a");
+      await flush();
+      // /a was purged so it had to re-fetch "a-fresh" instead of returning cached "a0"!
+      expect(app.text("content")).toBe("A:a-fresh");
+
+      await app.unmount();
+    } finally {
+      Date.now = origNow;
+    }
   });
 });
