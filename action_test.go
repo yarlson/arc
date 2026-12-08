@@ -463,3 +463,41 @@ func TestActionFormDecodingSlicesTextUnmarshalerOptionalPointersAndErrors(t *tes
 		t.Fatalf("expected plain text 400, got %d: %s", rec4.Code, rec4.Body.String())
 	}
 }
+
+func TestWithTrustedOriginsAllowsTrustedOriginRejectsUntrustedAndPanicsOnInvalid(t *testing.T) {
+	app := arc.New(arc.WithTrustedOrigins("https://trusted.example"))
+	arc.Action(app, "ping", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (map[string]bool, error) {
+		return map[string]bool{"ok": true}, nil
+	})
+
+	// 1. Cross-site POST from trusted Origin passes CSRF.
+	okReq := httptest.NewRequest("POST", "http://example.com/_arc/action/ping", strings.NewReader(`{}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Accept", "application/x-ndjson")
+	okReq.Header.Set("Origin", "https://trusted.example")
+	okReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	okRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for trusted cross-origin POST, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	// 2. Cross-site POST from untrusted Origin is still rejected (403).
+	badReq := httptest.NewRequest("POST", "http://example.com/_arc/action/ping", strings.NewReader(`{}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set("Origin", "https://evil.example")
+	badReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	badRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for untrusted cross-origin POST, got %d", badRec.Code)
+	}
+
+	// 3. Invalid origin syntax panics at startup.
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic for invalid trusted origin")
+		}
+	}()
+	_ = arc.New(arc.WithTrustedOrigins("not-a-valid-origin/path"))
+}

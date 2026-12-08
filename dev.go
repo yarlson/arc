@@ -216,7 +216,8 @@ func (a *App) writeLoaderError(w http.ResponseWriter, r *http.Request, isNDJSON 
 	_ = devErrorTmpl.Execute(w, struct {
 		failure
 		Generation string
-	}{f, a.devGeneration})
+		Nonce      string
+	}{f, a.devGeneration, a.requestNonce(r)})
 }
 
 // devErrorTmpl renders a loader failure on a full page load in dev mode. The
@@ -227,7 +228,7 @@ var devErrorTmpl = template.Must(template.New("arc-dev-error").Parse(`<!doctype 
 <head>
   <meta charset="utf-8">
   <title>arc: loader failed</title>
-  <style>body{margin:0;padding:2rem;background:#18181b;color:#f4f4f5;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}h1{margin:0 0 1rem;color:#f87171;font-size:16px}pre{white-space:pre-wrap;padding:1rem;background:#09090b;border-radius:6px;overflow:auto}</style>
+  <style{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}}>body{margin:0;padding:2rem;background:#18181b;color:#f4f4f5;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}h1{margin:0 0 1rem;color:#f87171;font-size:16px}pre{white-space:pre-wrap;padding:1rem;background:#09090b;border-radius:6px;overflow:auto}</style>
 </head>
 <body>
   <h1>{{.Message}}</h1>
@@ -237,7 +238,7 @@ var devErrorTmpl = template.Must(template.New("arc-dev-error").Parse(`<!doctype 
   {{- if .Stack}}
   <pre>{{.Stack}}</pre>
   {{- end}}
-  <script>var g={{.Generation}};new EventSource("/_arc/dev/events").onmessage=function(e){var m=JSON.parse(e.data);if(m.type==="reload"||(m.type==="hello"&&g&&m.generation!==g))location.reload()};</script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}}>var g={{.Generation}};new EventSource("/_arc/dev/events").onmessage=function(e){var m=JSON.parse(e.data);if(m.type==="reload"||(m.type==="hello"&&g&&m.generation!==g))location.reload()};</script>
 </body>
 </html>
 `))

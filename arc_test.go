@@ -416,3 +416,84 @@ func TestParentFailureCancelsDescendantLoadersImmediately(t *testing.T) {
 		}
 	})
 }
+
+type ctxNonceKey struct{}
+
+func TestWithCSPNonceAddsEscapedNonceToShellAndStreamedScripts(t *testing.T) {
+	t.Run("middleware nonce flows to bootstrap, entry, and streamed defer scripts", func(t *testing.T) {
+		cspMW := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				nonce := "n-12345"
+				w.Header().Set("Content-Security-Policy", "script-src 'nonce-"+nonce+"'")
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxNonceKey{}, nonce)))
+			})
+		}
+
+		app := arc.New(
+			arc.WithEntry("/assets/main.js"),
+			arc.WithMiddleware(cspMW),
+			arc.WithCSPNonce(func(r *http.Request) string {
+				v, _ := r.Context().Value(ctxNonceKey{}).(string)
+				return v
+			}),
+		)
+		arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
+			return map[string]any{
+				"late": arc.Async(ctx, func(ctx context.Context) (string, error) {
+					return "streamed", nil
+				}),
+			}, nil
+		})
+
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com/", nil))
+		body := rec.Body.String()
+
+		for _, want := range []string{
+			`<script nonce="n-12345">window.__ARC_INIT__=`,
+			`<script nonce="n-12345" type="module" src="/assets/main.js"></script>`,
+			`<script nonce="n-12345">__ARC_PUSH__(`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("missing %q in HTML:\n%s", want, body)
+			}
+		}
+		if strings.Contains(body, "<script>") || strings.Contains(body, "<script type=") {
+			t.Errorf("found script tag missing nonce attribute:\n%s", body)
+		}
+	})
+
+	t.Run("empty nonce omits attribute and unsafe nonce is HTML-escaped", func(t *testing.T) {
+		app := arc.New(
+			arc.WithEntry("/assets/main.js"),
+			arc.WithCSPNonce(func(r *http.Request) string {
+				return r.Header.Get("X-Test-Nonce")
+			}),
+		)
+		arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
+			return map[string]any{
+				"late": arc.Async(ctx, func(ctx context.Context) (string, error) { return "ok", nil }),
+			}, nil
+		})
+
+		// Empty nonce -> no nonce attribute anywhere.
+		emptyRec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(emptyRec, httptest.NewRequest("GET", "http://example.com/", nil))
+		if strings.Contains(emptyRec.Body.String(), "nonce=") {
+			t.Fatalf("empty nonce must omit nonce attribute:\n%s", emptyRec.Body.String())
+		}
+
+		// Unsafe nonce -> HTML-escaped in both shell and streamed script.
+		xssReq := httptest.NewRequest("GET", "http://example.com/", nil)
+		xssReq.Header.Set("X-Test-Nonce", `"><script>alert(1)</script>`)
+		xssRec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(xssRec, xssReq)
+		body := xssRec.Body.String()
+		if strings.Contains(body, `<script>alert(1)</script>`) {
+			t.Fatalf("unescaped nonce broke out of script attribute:\n%s", body)
+		}
+		if !strings.Contains(body, `nonce="&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"`) {
+			t.Fatalf("expected HTML-escaped nonce attribute:\n%s", body)
+		}
+	})
+}

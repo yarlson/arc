@@ -25,7 +25,9 @@ type App struct {
 	notFoundRoute    *Route
 	actions          []registeredAction
 	actionsByName    map[string]registeredAction
+	middleware       []func(http.Handler) http.Handler
 	actionMiddleware []func(http.Handler) http.Handler
+	cspNonce         func(*http.Request) string
 	entryJS          string
 	entryCSS         []string
 	assetsConfigured bool
@@ -48,6 +50,41 @@ func WithEntry(jsPath string, cssPaths ...string) Option {
 		a.entryJS = jsPath
 		a.entryCSS = append([]string(nil), cssPaths...)
 		a.assetsConfigured = true
+	}
+}
+
+// WithMiddleware attaches standard net/http middleware that runs inside
+// CrossOriginProtection for every request handled by App (pages, NotFoundPage,
+// actions, static assets, and custom Handle routes).
+func WithMiddleware(mw ...func(http.Handler) http.Handler) Option {
+	return func(a *App) {
+		for _, fn := range mw {
+			if fn != nil {
+				a.middleware = append(a.middleware, fn)
+			}
+		}
+	}
+}
+
+// WithTrustedOrigins registers cross-origin origins allowed by Go's
+// CrossOriginProtection (each formatted as "scheme://host[:port]").
+// Invalid origins panic at startup.
+func WithTrustedOrigins(origins ...string) Option {
+	return func(a *App) {
+		for _, origin := range origins {
+			if err := a.csrf.AddTrustedOrigin(origin); err != nil {
+				panic(fmt.Sprintf("arc: invalid trusted origin %q: %v", origin, err))
+			}
+		}
+	}
+}
+
+// WithCSPNonce configures a per-request Content-Security-Policy nonce source.
+// When fn returns a non-empty nonce, arc adds an escaped nonce attribute to
+// every script tag it renders (shell, streamed deferred chunks, and dev error pages).
+func WithCSPNonce(fn func(*http.Request) string) Option {
+	return func(a *App) {
+		a.cspNonce = fn
 	}
 }
 
@@ -130,7 +167,17 @@ func (a *App) Handler() http.Handler {
 			}
 		})
 	}
+	if len(a.middleware) > 0 {
+		root = wrapMiddleware(root, a.middleware)
+	}
 	return a.csrf.Handler(root)
+}
+
+func (a *App) requestNonce(r *http.Request) string {
+	if a.cspNonce == nil {
+		return ""
+	}
+	return a.cspNonce(r)
 }
 
 type responseProbe struct {
@@ -369,17 +416,17 @@ var shellTmpl = template.Must(template.New("arc-shell").Parse(`<!doctype html>
   <link rel="stylesheet" href="{{.}}">
   {{- end}}
   {{- if .DevOrigin}}
-  <script type="module">import RefreshRuntime from "{{.DevOrigin}}/@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>(type)=>type;window.__vite_plugin_react_preamble_installed__=true;</script>
-  <script type="module" src="{{.DevOrigin}}/@vite/client"></script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="module">import RefreshRuntime from "{{.DevOrigin}}/@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>(type)=>type;window.__vite_plugin_react_preamble_installed__=true;</script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="module" src="{{.DevOrigin}}/@vite/client"></script>
   {{- else if .EntryJS}}
   <link rel="modulepreload" href="{{.EntryJS}}">
   {{- end}}
 </head>
 <body>
   <div id="root"></div>
-  <script>window.__ARC_INIT__={{.InitJSON}};window.__ARC_DEFER__=[];window.__ARC_PUSH__=function(f){window.__ARC_DEFER__.push(f)};</script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}}>window.__ARC_INIT__={{.InitJSON}};window.__ARC_DEFER__=[];window.__ARC_PUSH__=function(f){window.__ARC_DEFER__.push(f)};</script>
   {{- if .EntryJS}}
-  <script type="module" src="{{.EntryJS}}"></script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="module" src="{{.EntryJS}}"></script>
   {{- end}}
 `))
 
@@ -641,6 +688,7 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
 	}
 
+	nonce := a.requestNonce(r)
 	rc := http.NewResponseController(w)
 	if err := shellTmpl.Execute(w, map[string]any{
 		"Head":      head,
@@ -648,11 +696,13 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 		"CSS":       a.entryCSS,
 		"DevOrigin": a.devServerURL,
 		"InitJSON":  initJSON,
+		"Nonce":     nonce,
 	}); err != nil {
 		return
 	}
 	_ = rc.Flush()
 
+	escapedNonce := template.HTMLEscapeString(nonce)
 	for {
 		select {
 		case <-r.Context().Done():
@@ -670,7 +720,13 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 			if err != nil {
 				continue
 			}
-			if _, err := fmt.Fprintf(w, "<script>__ARC_PUSH__(%s)</script>\n", chunkJSON); err != nil {
+			var writeErr error
+			if escapedNonce != "" {
+				_, writeErr = fmt.Fprintf(w, "<script nonce=\"%s\">__ARC_PUSH__(%s)</script>\n", escapedNonce, chunkJSON)
+			} else {
+				_, writeErr = fmt.Fprintf(w, "<script>__ARC_PUSH__(%s)</script>\n", chunkJSON)
+			}
+			if writeErr != nil {
 				return
 			}
 			_ = rc.Flush()
