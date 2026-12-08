@@ -91,7 +91,16 @@ func (a *App) newDeferStream(r *http.Request) (*deferStream, context.Context) {
 }
 
 func (s *deferStream) setMaxRouteIdx(maxIdx int) {
-	s.maxRouteIdx.Store(int32(maxIdx))
+	limit := int32(maxIdx)
+	for {
+		cur := s.maxRouteIdx.Load()
+		if limit >= cur {
+			return
+		}
+		if s.maxRouteIdx.CompareAndSwap(cur, limit) {
+			return
+		}
+	}
 }
 
 func (s *deferStream) allowFrame(frame deferFrame) bool {

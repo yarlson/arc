@@ -8,10 +8,12 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yarlson/arc"
 )
@@ -320,5 +322,138 @@ func TestActionMultipartFileUploadDecodesFilesAndEnforcesSecurityLimits(t *testi
 	app.Handler().ServeHTTP(bigRec, bigReq)
 	if bigRec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized multipart upload, got %d", bigRec.Code)
+	}
+}
+
+func TestActionFormDecodingSlicesTextUnmarshalerOptionalPointersAndErrors(t *testing.T) {
+	type richFormIn struct {
+		Tags   []string   `json:"tags"`
+		Counts []int      `json:"counts"`
+		Addr   netip.Addr `json:"addr"`
+		DueAt  *time.Time `json:"dueAt"`
+		Limit  *int       `json:"limit"`
+		Note   *string    `json:"note"`
+	}
+	type richFormOut struct {
+		Tags    []string `json:"tags"`
+		Counts  []int    `json:"counts"`
+		Addr    string   `json:"addr"`
+		DueAt   string   `json:"dueAt"`
+		HasDue  bool     `json:"hasDue"`
+		Limit   int      `json:"limit"`
+		HasLim  bool     `json:"hasLim"`
+		HasNote bool     `json:"hasNote"`
+		Note    string   `json:"note"`
+	}
+	type unsupportedFormIn struct {
+		Meta map[string]string `json:"meta"`
+	}
+
+	app := arc.New()
+	arc.Action(app, "forms.rich", func(ctx context.Context, w *arc.Responder, r *http.Request, in richFormIn) (richFormOut, error) {
+		out := richFormOut{
+			Tags:    in.Tags,
+			Counts:  in.Counts,
+			Addr:    in.Addr.String(),
+			HasDue:  in.DueAt != nil,
+			HasLim:  in.Limit != nil,
+			HasNote: in.Note != nil,
+		}
+		if in.DueAt != nil {
+			out.DueAt = in.DueAt.Format(time.RFC3339)
+		}
+		if in.Limit != nil {
+			out.Limit = *in.Limit
+		}
+		if in.Note != nil {
+			out.Note = *in.Note
+		}
+		return out, nil
+	})
+	arc.Action(app, "forms.unsupported", func(ctx context.Context, w *arc.Responder, r *http.Request, in unsupportedFormIn) (struct{}, error) {
+		return struct{}{}, nil
+	})
+
+	postForm := func(action string, vals url.Values, ndjson bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://example.com/_arc/action/"+action, strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		if ndjson {
+			req.Header.Set("Accept", "application/x-ndjson")
+		}
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Multi-value slices, TextUnmarshaler, empty optional pointers stay nil, empty *string becomes "".
+	rec1 := postForm("forms.rich", url.Values{
+		"tags":   {"go", "react"},
+		"counts": {"1", "2"},
+		"addr":   {"192.0.2.1"},
+		"dueAt":  {""},
+		"limit":  {""},
+		"note":   {""},
+	}, true)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var res1 struct {
+		OK   bool        `json:"ok"`
+		Data richFormOut `json:"data"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &res1); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if !res1.OK || len(res1.Data.Tags) != 2 || res1.Data.Tags[0] != "go" || res1.Data.Tags[1] != "react" ||
+		len(res1.Data.Counts) != 2 || res1.Data.Counts[0] != 1 || res1.Data.Counts[1] != 2 ||
+		res1.Data.Addr != "192.0.2.1" || res1.Data.HasDue || res1.Data.HasLim || !res1.Data.HasNote || res1.Data.Note != "" {
+		t.Fatalf("unexpected decoded rich form: %+v", res1.Data)
+	}
+
+	// 2. Populated optional pointers decode properly.
+	rec2 := postForm("forms.rich", url.Values{
+		"addr":  {"2001:db8::1"},
+		"dueAt": {"2026-12-08T10:00:00Z"},
+		"limit": {"42"},
+	}, true)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var res2 struct {
+		OK   bool        `json:"ok"`
+		Data richFormOut `json:"data"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &res2); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if !res2.Data.HasDue || res2.Data.DueAt != "2026-12-08T10:00:00Z" || !res2.Data.HasLim || res2.Data.Limit != 42 {
+		t.Fatalf("unexpected populated optional pointers: %+v", res2.Data)
+	}
+
+	// 3. Unsupported field type returns 400 NDJSON action error frame when Accept is NDJSON.
+	rec3 := postForm("forms.unsupported", url.Values{"meta": {"x"}}, true)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported form field, got %d: %s", rec3.Code, rec3.Body.String())
+	}
+	if !strings.Contains(rec3.Header().Get("Content-Type"), "application/x-ndjson") {
+		t.Fatalf("expected NDJSON content type for 400 bad input, got %q", rec3.Header().Get("Content-Type"))
+	}
+	var errFrame struct {
+		Kind  string `json:"kind"`
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &errFrame); err != nil {
+		t.Fatalf("invalid 400 NDJSON frame: %v\nbody=%s", err, rec3.Body.String())
+	}
+	if errFrame.Kind != "action" || errFrame.OK || errFrame.Error != "invalid action input" {
+		t.Fatalf("unexpected 400 NDJSON frame: %+v", errFrame)
+	}
+
+	// 4. Non-NDJSON bad input keeps plain text 400.
+	rec4 := postForm("forms.rich", url.Values{"counts": {"not-an-int"}}, false)
+	if rec4.Code != http.StatusBadRequest || !strings.Contains(rec4.Body.String(), "invalid action input") {
+		t.Fatalf("expected plain text 400, got %d: %s", rec4.Code, rec4.Body.String())
 	}
 }
