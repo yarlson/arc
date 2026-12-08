@@ -285,3 +285,37 @@ func TestErrorClampingAndActionRevalidationStatusError(t *testing.T) {
 		t.Fatalf("expected 404 error frame on revalidation after delete, got:\n%s", rec.Body.String())
 	}
 }
+
+func TestUnauthorizedEmits401HTMLAndNDJSONWithDefaultMessage(t *testing.T) {
+	if se := arc.Unauthorized("").(*arc.StatusError); se.Status != http.StatusUnauthorized || se.Message != "Unauthorized" {
+		t.Fatalf("expected 401 with default Unauthorized message, got %+v", se)
+	}
+
+	app := arc.New(arc.WithEntry("/assets/main.js"))
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (rootData, error) {
+		return rootData{User: "Guest"}, nil
+	})
+	arc.Page(app, "/account", "account", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, arc.Unauthorized("sign in required")
+	}, arc.Parent(root))
+
+	htmlRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(htmlRec, httptest.NewRequest("GET", "http://example.com/account", nil))
+	if htmlRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 HTML, got %d", htmlRec.Code)
+	}
+	if !strings.Contains(htmlRec.Body.String(), `"status":401`) || !strings.Contains(htmlRec.Body.String(), `"message":"sign in required"`) {
+		t.Fatalf("unexpected 401 HTML shell:\n%s", htmlRec.Body.String())
+	}
+
+	ndReq := httptest.NewRequest("GET", "http://example.com/account", nil)
+	ndReq.Header.Set("Accept", "application/x-ndjson")
+	ndRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(ndRec, ndReq)
+	if ndRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 NDJSON, got %d", ndRec.Code)
+	}
+	if !strings.Contains(ndRec.Body.String(), `"kind":"error"`) || !strings.Contains(ndRec.Body.String(), `"status":401`) || !strings.Contains(ndRec.Body.String(), `"sign in required"`) {
+		t.Fatalf("unexpected 401 NDJSON frame:\n%s", ndRec.Body.String())
+	}
+}

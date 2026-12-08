@@ -385,22 +385,63 @@ function headWarnings(head: ArcHead): string[] {
   if (head.canonical && !/^https?:\/\//.test(head.canonical)) {
     warnings.push("canonical is not an absolute URL.");
   }
+  if (head.ogUrl && !/^https?:\/\//.test(head.ogUrl)) {
+    warnings.push("ogUrl is not an absolute URL.");
+  }
   return warnings;
 }
+
+const CORE_HEAD_FIELDS = ["title", "description", "canonical", "ogTitle", "ogImage"] as const;
+const EXTRA_HEAD_FIELDS = [
+  "titleTemplate",
+  "robots",
+  "ogDescription",
+  "ogType",
+  "ogUrl",
+  "twitterCard",
+  "lang",
+  "dir",
+  "htmlClass",
+] as const;
 
 function HeadTab() {
   const { state } = useRouterInternals();
   const head = resolveHead(state.chain, state.headByID);
+  const extraFields = EXTRA_HEAD_FIELDS.filter((k) => Boolean(head[k]));
   return (
     <div className="split">
       <div>
         <div className="kv">
-          {(["title", "description", "canonical", "ogTitle", "ogImage"] as const).map((k) => (
+          {CORE_HEAD_FIELDS.map((k) => (
             <React.Fragment key={k}>
               <span className="muted">{k}</span>
               <span>{head[k] ?? <span className="muted">—</span>}</span>
             </React.Fragment>
           ))}
+          {extraFields.map((k) => (
+            <React.Fragment key={k}>
+              <span className="muted">{k}</span>
+              <span>{head[k]}</span>
+            </React.Fragment>
+          ))}
+          {head.meta && head.meta.length > 0 && (
+            <>
+              <span className="muted">meta</span>
+              <span>{head.meta.length} custom tag{head.meta.length === 1 ? "" : "s"}</span>
+            </>
+          )}
+          {head.links && head.links.length > 0 && (
+            <>
+              <span className="muted">links</span>
+              <span>{head.links.length} link{head.links.length === 1 ? "" : "s"}</span>
+            </>
+          )}
+          {head.jsonLd !== undefined && head.jsonLd !== null && (
+            <>
+              <span className="muted">jsonLd</span>
+              <span>present</span>
+            </>
+          )}
         </div>
         {headWarnings(head).map((w) => (
           <div key={w} className="warn">{w}</div>
@@ -410,7 +451,7 @@ function HeadTab() {
         {head.ogImage && <img src={head.ogImage} alt="" />}
         <div>
           <div>{head.ogTitle ?? head.title ?? "(no title)"}</div>
-          <div className="muted">{head.description}</div>
+          <div className="muted">{head.ogDescription ?? head.description}</div>
         </div>
       </div>
     </div>

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 
 	"github.com/yarlson/arc"
 )
@@ -283,5 +284,118 @@ func TestMiddlewareWrappedWriterNotModifiedOpenRedirectAndRevalError(t *testing.
 	lines := strings.Split(strings.TrimSpace(rRec.Body.String()), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[1], `"kind":"error"`) || !strings.Contains(lines[1], `"status":403`) || !strings.Contains(lines[1], `"access revoked"`) {
 		t.Fatalf("expected NDJSON 403 error frame from reval middleware, got:\n%s", rRec.Body.String())
+	}
+}
+
+type ctxTraceKey struct{}
+
+func TestWithMiddlewareRunsInsideCSRFOnAllRoutesWithoutDoublingRevalidation(t *testing.T) {
+	var calls atomic.Int32
+	var order []string
+
+	mw1 := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			order = append(order, "mw1")
+			w.Header().Set("X-Global", "1")
+			ctx := context.WithValue(r.Context(), ctxTraceKey{}, "trace-42")
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+	mw2 := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			order = append(order, "mw2")
+			next.ServeHTTP(w, r)
+		})
+	}
+	routeMW := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			order = append(order, "route")
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	dist := fstest.MapFS{
+		".vite/manifest.json": &fstest.MapFile{
+			Data: []byte(`{"src/main.tsx":{"file":"assets/main.js","isEntry":true}}`),
+		},
+		"assets/main.js": &fstest.MapFile{Data: []byte(`console.log("ok")`)},
+	}
+	app := arc.New(arc.WithAssets(dist), arc.WithMiddleware(nil, mw1, mw2))
+	arc.Page(app, "/items", "items", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
+		trace, _ := ctx.Value(ctxTraceKey{}).(string)
+		return map[string]string{"trace": trace}, nil
+	}, arc.Use(routeMW))
+	arc.NotFoundPage(app, "notFound", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]string, error) {
+		trace, _ := ctx.Value(ctxTraceKey{}).(string)
+		return map[string]string{"trace": trace}, nil
+	})
+	arc.Action(app, "items.touch", func(ctx context.Context, w *arc.Responder, r *http.Request, in struct{}) (map[string]string, error) {
+		trace, _ := ctx.Value(ctxTraceKey{}).(string)
+		return map[string]string{"trace": trace}, nil
+	})
+	app.Handle("GET /healthz", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trace, _ := r.Context().Value(ctxTraceKey{}).(string)
+		_, _ = w.Write([]byte("ok:" + trace))
+	}))
+
+	// 1. Page request runs mw1 -> mw2 -> routeMW and passes context into loader.
+	order = nil
+	pReq := httptest.NewRequest("GET", "http://example.com/items", nil)
+	pReq.Header.Set("Accept", "application/x-ndjson")
+	pRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || pRec.Header().Get("X-Global") != "1" || !strings.Contains(pRec.Body.String(), `"trace":"trace-42"`) {
+		t.Fatalf("unexpected page response: code=%d hdr=%q body=%s", pRec.Code, pRec.Header().Get("X-Global"), pRec.Body.String())
+	}
+	if strings.Join(order, ",") != "mw1,mw2,route" {
+		t.Fatalf("expected middleware order mw1,mw2,route, got %v", order)
+	}
+
+	// 2. NotFoundPage runs through WithMiddleware.
+	nfRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(nfRec, httptest.NewRequest("GET", "http://example.com/missing", nil))
+	if nfRec.Code != http.StatusNotFound || nfRec.Header().Get("X-Global") != "1" || !strings.Contains(nfRec.Body.String(), `"trace":"trace-42"`) {
+		t.Fatalf("unexpected notFound response: code=%d hdr=%q body=%s", nfRec.Code, nfRec.Header().Get("X-Global"), nfRec.Body.String())
+	}
+
+	// 3. Custom app.Handle route and static assets run through WithMiddleware.
+	hRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(hRec, httptest.NewRequest("GET", "http://example.com/healthz", nil))
+	if hRec.Code != http.StatusOK || hRec.Header().Get("X-Global") != "1" || hRec.Body.String() != "ok:trace-42" {
+		t.Fatalf("unexpected custom Handle response: code=%d hdr=%q body=%q", hRec.Code, hRec.Header().Get("X-Global"), hRec.Body.String())
+	}
+	assetRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(assetRec, httptest.NewRequest("GET", "http://example.com/assets/main.js", nil))
+	if assetRec.Code != http.StatusOK || assetRec.Header().Get("X-Global") != "1" {
+		t.Fatalf("unexpected asset response: code=%d hdr=%q", assetRec.Code, assetRec.Header().Get("X-Global"))
+	}
+
+	// 4. Cross-site POST is blocked by CSRF BEFORE WithMiddleware runs.
+	calls.Store(0)
+	csReq := httptest.NewRequest("POST", "http://example.com/_arc/action/items.touch", strings.NewReader(`{}`))
+	csReq.Header.Set("Content-Type", "application/json")
+	csReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(csRec, csReq)
+	if csRec.Code != http.StatusForbidden || calls.Load() != 0 {
+		t.Fatalf("expected CSRF 403 before WithMiddleware runs, got code=%d calls=%d", csRec.Code, calls.Load())
+	}
+
+	// 5. Action + single-round-trip revalidation runs WithMiddleware ONCE and shares ctx into both action and revalidated loader.
+	calls.Store(0)
+	aReq := httptest.NewRequest("POST", "http://example.com/_arc/action/items.touch", strings.NewReader(`{}`))
+	aReq.Header.Set("Content-Type", "application/json")
+	aReq.Header.Set("Accept", "application/x-ndjson")
+	aReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	aReq.Header.Set("X-Arc-Route", "/items")
+	aRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(aRec, aReq)
+	if aRec.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("expected WithMiddleware to run once during action+revalidation, got code=%d calls=%d body=%s", aRec.Code, calls.Load(), aRec.Body.String())
+	}
+	lines := strings.Split(strings.TrimSpace(aRec.Body.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"trace":"trace-42"`) || !strings.Contains(lines[1], `"trace":"trace-42"`) {
+		t.Fatalf("expected trace context in both action and revalidated loader frames:\n%s", aRec.Body.String())
 	}
 }

@@ -416,3 +416,290 @@ func TestParentFailureCancelsDescendantLoadersImmediately(t *testing.T) {
 		}
 	})
 }
+
+type ctxNonceKey struct{}
+
+func TestWithCSPNonceAddsEscapedNonceToShellAndStreamedScripts(t *testing.T) {
+	t.Run("middleware nonce flows to bootstrap, entry, and streamed defer scripts", func(t *testing.T) {
+		cspMW := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				nonce := "n-12345"
+				w.Header().Set("Content-Security-Policy", "script-src 'nonce-"+nonce+"'")
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxNonceKey{}, nonce)))
+			})
+		}
+
+		app := arc.New(
+			arc.WithEntry("/assets/main.js"),
+			arc.WithMiddleware(cspMW),
+			arc.WithCSPNonce(func(r *http.Request) string {
+				v, _ := r.Context().Value(ctxNonceKey{}).(string)
+				return v
+			}),
+		)
+		arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
+			return map[string]any{
+				"late": arc.Async(ctx, func(ctx context.Context) (string, error) {
+					return "streamed", nil
+				}),
+			}, nil
+		})
+
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com/", nil))
+		body := rec.Body.String()
+
+		for _, want := range []string{
+			`<script nonce="n-12345">window.__ARC_INIT__=`,
+			`<script nonce="n-12345" type="module" src="/assets/main.js"></script>`,
+			`<script nonce="n-12345">__ARC_PUSH__(`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("missing %q in HTML:\n%s", want, body)
+			}
+		}
+		if strings.Contains(body, "<script>") || strings.Contains(body, "<script type=") {
+			t.Errorf("found script tag missing nonce attribute:\n%s", body)
+		}
+	})
+
+	t.Run("empty nonce omits attribute and unsafe nonce is HTML-escaped", func(t *testing.T) {
+		app := arc.New(
+			arc.WithEntry("/assets/main.js"),
+			arc.WithCSPNonce(func(r *http.Request) string {
+				return r.Header.Get("X-Test-Nonce")
+			}),
+		)
+		arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (map[string]any, error) {
+			return map[string]any{
+				"late": arc.Async(ctx, func(ctx context.Context) (string, error) { return "ok", nil }),
+			}, nil
+		})
+
+		// Empty nonce -> no nonce attribute anywhere.
+		emptyRec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(emptyRec, httptest.NewRequest("GET", "http://example.com/", nil))
+		if strings.Contains(emptyRec.Body.String(), "nonce=") {
+			t.Fatalf("empty nonce must omit nonce attribute:\n%s", emptyRec.Body.String())
+		}
+
+		// Unsafe nonce -> HTML-escaped in both shell and streamed script.
+		xssReq := httptest.NewRequest("GET", "http://example.com/", nil)
+		xssReq.Header.Set("X-Test-Nonce", `"><script>alert(1)</script>`)
+		xssRec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(xssRec, xssReq)
+		body := xssRec.Body.String()
+		if strings.Contains(body, `<script>alert(1)</script>`) {
+			t.Fatalf("unescaped nonce broke out of script attribute:\n%s", body)
+		}
+		if !strings.Contains(body, `nonce="&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"`) {
+			t.Fatalf("expected HTML-escaped nonce attribute:\n%s", body)
+		}
+	})
+}
+
+func TestRichHeadTitleTemplateHTMLAttrsMetaLinksAndJSONLD(t *testing.T) {
+	app := arc.New(
+		arc.WithEntry("/assets/main.js"),
+		arc.WithCSPNonce(func(r *http.Request) string { return "head-nonce" }),
+	)
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{
+			Title:         "Arc Home",
+			TitleTemplate: "%s · Arc",
+			Lang:          "uk",
+			Dir:           "rtl",
+			HTMLClass:     "theme-editorial",
+			Meta: []arc.HeadTag{
+				{Name: "theme-color", Content: "#111111"},
+				{Name: "author", Content: "Arc Team"},
+			},
+			Links: []arc.HeadLink{
+				{Rel: "icon", Href: "/favicon.ico", Type: "image/x-icon"},
+			},
+		}
+	}))
+
+	// Index route sets no Title -> keeps root's own Title without self-applying TitleTemplate.
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root))
+
+	// Child route sets Title + rich SEO/OG/Twitter/Meta/Links/JSONLD.
+	arc.Page(app, "/posts/{slug}", "post", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{
+			Title:         "100%s Pure Go",
+			Description:   "Post summary",
+			Robots:        "index, follow",
+			Canonical:     "https://example.com/posts/pure-go",
+			OGTitle:       "Pure Go OG",
+			OGDescription: "OG summary",
+			OGType:        "article",
+			OGURL:         "https://example.com/posts/pure-go",
+			OGImage:       "https://example.com/og.png",
+			TwitterCard:   "summary_large_image",
+			Meta: []arc.HeadTag{
+				{Name: "theme-color", Content: "#222222"},
+				{Property: "article:section", Content: "Engineering"},
+			},
+			Links: []arc.HeadLink{
+				{Rel: "alternate", Href: "/rss.xml", Type: "application/rss+xml"},
+				{Rel: "preload", Href: "/fonts/inter.woff2", As: "font", Type: "font/woff2", CrossOrigin: "anonymous"},
+			},
+			JSONLD: map[string]any{
+				"@context": "https://schema.org",
+				"@type":    "Article",
+				"headline": "Safe </script><script>alert(1)</script> \u2028\u2029",
+			},
+		}
+	}))
+
+	// 1. Root index keeps root's own Title (TitleTemplate does NOT apply to declaring route).
+	homeRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(homeRec, httptest.NewRequest("GET", "http://example.com/", nil))
+	homeHTML := homeRec.Body.String()
+	for _, want := range []string{
+		`<html lang="uk" dir="rtl" class="theme-editorial">`,
+		`<title>Arc Home</title>`,
+		`<meta data-arc-head="1" name="theme-color" content="#111111">`,
+		`<link data-arc-head="1" rel="icon" href="/favicon.ico" type="image/x-icon">`,
+	} {
+		if !strings.Contains(homeHTML, want) {
+			t.Errorf("home HTML missing %q:\n%s", want, homeHTML)
+		}
+	}
+	if strings.Contains(homeHTML, "Arc Home · Arc") {
+		t.Errorf("TitleTemplate must not apply to declaring route itself:\n%s", homeHTML)
+	}
+
+	// 2. Child page composes TitleTemplate, merges/deduplicates Meta, appends Links, and escapes JSONLD with nonce.
+	postRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(postRec, httptest.NewRequest("GET", "http://example.com/posts/pure-go", nil))
+	postHTML := postRec.Body.String()
+	for _, want := range []string{
+		`<html lang="uk" dir="rtl" class="theme-editorial">`,
+		`<title>100%s Pure Go · Arc</title>`,
+		`<meta name="robots" content="index, follow">`,
+		`<meta property="og:description" content="OG summary">`,
+		`<meta property="og:type" content="article">`,
+		`<meta property="og:url" content="https://example.com/posts/pure-go">`,
+		`<meta name="twitter:card" content="summary_large_image">`,
+		`<meta data-arc-head="1" name="theme-color" content="#222222">`,
+		`<meta data-arc-head="1" name="author" content="Arc Team">`,
+		`<meta data-arc-head="1" property="article:section" content="Engineering">`,
+		`<link data-arc-head="1" rel="icon" href="/favicon.ico" type="image/x-icon">`,
+		`<link data-arc-head="1" rel="alternate" href="/rss.xml" type="application/rss&#43;xml">`,
+		`<link data-arc-head="1" rel="preload" href="/fonts/inter.woff2" type="font/woff2" as="font" crossorigin="anonymous">`,
+		`<script data-arc-head="1" nonce="head-nonce" type="application/ld+json">{`,
+		`\u003c/script\u003e`,
+		`\u2028\u2029`,
+	} {
+		if !strings.Contains(postHTML, want) {
+			t.Errorf("post HTML missing %q:\n%s", want, postHTML)
+		}
+	}
+	if strings.Contains(postHTML, `content="#111111"`) {
+		t.Errorf("child Meta tag should override parent tag with same name:\n%s", postHTML)
+	}
+	if strings.Contains(postHTML, `</script><script>alert(1)`) {
+		t.Errorf("unescaped </script> in JSON-LD:\n%s", postHTML)
+	}
+
+	// 3. NDJSON payload carries extended head fields per route (including titleTemplate).
+	ndReq := httptest.NewRequest("GET", "http://example.com/posts/pure-go", nil)
+	ndReq.Header.Set("Accept", "application/x-ndjson")
+	ndRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(ndRec, ndReq)
+	ndBody := ndRec.Body.String()
+	for _, want := range []string{
+		`"title":"100%s Pure Go · Arc"`,
+		`"titleTemplate":"%s · Arc"`,
+		`"robots":"index, follow"`,
+		`"ogDescription":"OG summary"`,
+		`"ogType":"article"`,
+		`"ogUrl":"https://example.com/posts/pure-go"`,
+		`"twitterCard":"summary_large_image"`,
+		`"lang":"uk"`,
+		`"dir":"rtl"`,
+		`"htmlClass":"theme-editorial"`,
+		`"jsonLd":{`,
+	} {
+		if !strings.Contains(ndBody, want) {
+			t.Errorf("NDJSON payload missing %q:\n%s", want, ndBody)
+		}
+	}
+}
+
+func TestHeadJSONLDTypedNilAndRawMessageSafety(t *testing.T) {
+	type ld struct {
+		Type string `json:"@type"`
+	}
+	app := arc.New(arc.WithEntry("/assets/main.js"))
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{JSONLD: &ld{Type: "WebSite"}}
+	}))
+	arc.Page(app, "/typed-nil", "typedNil", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		var nilLD *ld
+		return arc.Head{Title: "Nil LD", JSONLD: nilLD}
+	}))
+	arc.Page(app, "/raw-null", "rawNull", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{Title: "Raw Null", JSONLD: json.RawMessage(" null ")}
+	}))
+	arc.Page(app, "/raw-xss", "rawXSS", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{JSONLD: json.RawMessage(`{"name":"</script><script>alert(1)</script>"}`)}
+	}))
+
+	// 1. Typed nil and raw "null" preserve parent WebSite JSON-LD on SSR and omit jsonLd on child NDJSON.
+	for _, tc := range []struct {
+		path string
+		id   string
+	}{
+		{"/typed-nil", "typedNil"},
+		{"/raw-null", "rawNull"},
+	} {
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://example.com"+tc.path, nil))
+		html := rec.Body.String()
+		wantScript := `<script data-arc-head="1" type="application/ld+json">{"@type":"WebSite"}</script>`
+		if !strings.Contains(html, wantScript) {
+			t.Errorf("%s: expected parent JSON-LD script %s:\n%s", tc.path, wantScript, html)
+		}
+		if strings.Contains(html, `type="application/ld+json">null<`) {
+			t.Errorf("%s: emitted invalid null JSON-LD:\n%s", tc.path, html)
+		}
+
+		ndReq := httptest.NewRequest("GET", "http://example.com"+tc.path, nil)
+		ndReq.Header.Set("Accept", "application/x-ndjson")
+		ndRec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(ndRec, ndReq)
+		var frame struct {
+			Heads map[string]map[string]any `json:"heads"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(ndRec.Body.String())), &frame); err != nil {
+			t.Fatalf("%s: invalid NDJSON: %v\n%s", tc.path, err, ndRec.Body.String())
+		}
+		if _, has := frame.Heads[tc.id]["jsonLd"]; has {
+			t.Errorf("%s: expected child head %q to omit jsonLd, got %+v", tc.path, tc.id, frame.Heads[tc.id])
+		}
+	}
+
+	// 2. json.RawMessage containing </script> is safely escaped.
+	xssRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(xssRec, httptest.NewRequest("GET", "http://example.com/raw-xss", nil))
+	if strings.Contains(xssRec.Body.String(), `</script><script>alert(1)`) || !strings.Contains(xssRec.Body.String(), `\u003c/script\u003e`) {
+		t.Fatalf("json.RawMessage not safely escaped:\n%s", xssRec.Body.String())
+	}
+}

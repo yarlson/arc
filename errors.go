@@ -40,3 +40,8 @@ func NotFound(message string) error {
 func Forbidden(message string) error {
 	return Error(http.StatusForbidden, message)
 }
+
+// Unauthorized returns a 401 StatusError with a user-facing message.
+func Unauthorized(message string) error {
+	return Error(http.StatusUnauthorized, message)
+}

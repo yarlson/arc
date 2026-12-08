@@ -16,13 +16,43 @@ export interface RouteMatch {
   data: unknown;
 }
 
+/** A custom <meta> element rendered in <head>. */
+export interface ArcHeadTag {
+  name?: string;
+  property?: string;
+  content?: string;
+}
+
+/** A custom <link> element rendered in <head>. */
+export interface ArcHeadLink {
+  rel?: string;
+  href?: string;
+  type?: string;
+  sizes?: string;
+  media?: string;
+  as?: string;
+  crossOrigin?: string;
+}
+
 /** Document metadata resolved by the Go route chain. */
 export interface ArcHead {
   title?: string;
+  titleTemplate?: string;
   description?: string;
   canonical?: string;
+  robots?: string;
   ogTitle?: string;
+  ogDescription?: string;
+  ogType?: string;
+  ogUrl?: string;
   ogImage?: string;
+  twitterCard?: string;
+  lang?: string;
+  dir?: string;
+  htmlClass?: string;
+  meta?: ArcHeadTag[];
+  links?: ArcHeadLink[];
+  jsonLd?: unknown;
 }
 
 /** Diagnostics the Go server adds to every route payload in dev mode only. */
@@ -311,12 +341,65 @@ function getDevTools(): DevToolsPlugin | null {
 /** Merges route metadata along the chain; child routes override the fields they set. */
 export function resolveHead(chain: string[], headByID: Record<string, ArcHead>): ArcHead {
   const head: ArcHead = {};
+  let activeTemplate = "";
+  const metaList: ArcHeadTag[] = [];
+  const metaIndex = new Map<string, number>();
+  const linksList: ArcHeadLink[] = [];
+
   for (const id of chain) {
-    for (const [key, value] of Object.entries(headByID[id] ?? {})) {
-      if (value) head[key as keyof ArcHead] = value;
+    const next = headByID[id];
+    if (!next) continue;
+    if (next.title) {
+      head.title = activeTemplate
+        ? activeTemplate.replace("%s", () => next.title!)
+        : next.title;
+    }
+    if (next.titleTemplate) {
+      activeTemplate = next.titleTemplate;
+      head.titleTemplate = next.titleTemplate;
+    }
+    if (next.description) head.description = next.description;
+    if (next.canonical) head.canonical = next.canonical;
+    if (next.robots) head.robots = next.robots;
+    if (next.ogTitle) head.ogTitle = next.ogTitle;
+    if (next.ogDescription) head.ogDescription = next.ogDescription;
+    if (next.ogType) head.ogType = next.ogType;
+    if (next.ogUrl) head.ogUrl = next.ogUrl;
+    if (next.ogImage) head.ogImage = next.ogImage;
+    if (next.twitterCard) head.twitterCard = next.twitterCard;
+    if (next.lang) head.lang = next.lang;
+    if (next.dir) head.dir = next.dir;
+    if (next.htmlClass) head.htmlClass = next.htmlClass;
+    if (next.meta?.length) {
+      for (const tag of next.meta) {
+        if (!tag.name && !tag.property) continue;
+        const key = tag.name ? `name:${tag.name}` : `property:${tag.property}`;
+        const existingIdx = metaIndex.get(key);
+        if (existingIdx !== undefined) {
+          metaList[existingIdx] = tag;
+        } else {
+          metaIndex.set(key, metaList.length);
+          metaList.push(tag);
+        }
+      }
+    }
+    if (next.links?.length) {
+      for (const link of next.links) {
+        if (!link.rel || !link.href) continue;
+        linksList.push(link);
+      }
+    }
+    if (next.jsonLd !== undefined && next.jsonLd !== null) {
+      head.jsonLd = next.jsonLd;
     }
   }
+  if (metaList.length > 0) head.meta = metaList;
+  if (linksList.length > 0) head.links = linksList;
   return head;
+}
+
+function splitClasses(raw?: string): string[] {
+  return raw ? raw.trim().split(/\s+/).filter(Boolean) : [];
 }
 
 function setHeadTag(selector: string, create: () => HTMLElement, attr: string, value?: string): void {
@@ -340,11 +423,41 @@ function metaTag(key: "name" | "property", value: string): () => HTMLElement {
   };
 }
 
-/** Updates the <head> tags that the Go shell renders, after a soft navigation. */
-function applyHead(head: ArcHead): void {
+/** Updates the <head> tags and <html> attributes that the Go shell renders, after a soft navigation. */
+function applyHead(head: ArcHead, prevHead?: ArcHead): void {
   // An untitled page has no <title> on a full load either.
   document.title = head.title ?? "";
+
+  const html = document.documentElement;
+  if (head.lang) {
+    html.setAttribute("lang", head.lang);
+  } else if (prevHead?.lang) {
+    html.setAttribute("lang", "en");
+  }
+  if (head.dir) {
+    html.setAttribute("dir", head.dir);
+  } else if (prevHead?.dir) {
+    html.removeAttribute("dir");
+  }
+  const prevClasses = splitClasses(prevHead?.htmlClass);
+  const nextClasses = splitClasses(head.htmlClass);
+  const nextSet = new Set(nextClasses);
+  for (const cls of prevClasses) {
+    if (!nextSet.has(cls)) html.classList.remove(cls);
+  }
+  for (const cls of nextClasses) {
+    html.classList.add(cls);
+  }
+  if (prevClasses.length > 0 && html.classList.length === 0) {
+    html.removeAttribute("class");
+  }
+
+  for (const existing of document.head.querySelectorAll('[data-arc-head="1"]')) {
+    existing.remove();
+  }
+
   setHeadTag('meta[name="description"]', metaTag("name", "description"), "content", head.description);
+  setHeadTag('meta[name="robots"]', metaTag("name", "robots"), "content", head.robots);
   setHeadTag(
     'link[rel="canonical"]',
     () => {
@@ -356,7 +469,45 @@ function applyHead(head: ArcHead): void {
     head.canonical
   );
   setHeadTag('meta[property="og:title"]', metaTag("property", "og:title"), "content", head.ogTitle);
+  setHeadTag('meta[property="og:description"]', metaTag("property", "og:description"), "content", head.ogDescription);
+  setHeadTag('meta[property="og:type"]', metaTag("property", "og:type"), "content", head.ogType);
+  setHeadTag('meta[property="og:url"]', metaTag("property", "og:url"), "content", head.ogUrl);
   setHeadTag('meta[property="og:image"]', metaTag("property", "og:image"), "content", head.ogImage);
+  setHeadTag('meta[name="twitter:card"]', metaTag("name", "twitter:card"), "content", head.twitterCard);
+
+  if (head.meta) {
+    for (const tag of head.meta) {
+      if (!tag.name && !tag.property) continue;
+      const el = document.createElement("meta");
+      el.setAttribute("data-arc-head", "1");
+      if (tag.name) el.setAttribute("name", tag.name);
+      if (tag.property) el.setAttribute("property", tag.property);
+      el.setAttribute("content", tag.content ?? "");
+      document.head.appendChild(el);
+    }
+  }
+  if (head.links) {
+    for (const link of head.links) {
+      if (!link.rel || !link.href) continue;
+      const el = document.createElement("link");
+      el.setAttribute("data-arc-head", "1");
+      el.setAttribute("rel", link.rel);
+      el.setAttribute("href", link.href);
+      if (link.type) el.setAttribute("type", link.type);
+      if (link.sizes) el.setAttribute("sizes", link.sizes);
+      if (link.media) el.setAttribute("media", link.media);
+      if (link.as) el.setAttribute("as", link.as);
+      if (link.crossOrigin) el.setAttribute("crossorigin", link.crossOrigin);
+      document.head.appendChild(el);
+    }
+  }
+  if (head.jsonLd !== undefined && head.jsonLd !== null) {
+    const el = document.createElement("script");
+    el.setAttribute("data-arc-head", "1");
+    el.setAttribute("type", "application/ld+json");
+    el.textContent = JSON.stringify(head.jsonLd);
+    document.head.appendChild(el);
+  }
 }
 
 async function readNDJSON(
@@ -600,6 +751,10 @@ export function ArcProvider({
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  const appliedHeadRef = useRef<ArcHead | null>(null);
+  if (appliedHeadRef.current === null) {
+    appliedHeadRef.current = resolveHead(state.chain, state.headByID);
+  }
   const navAbortRef = useRef<AbortController | null>(null);
   const navSeqRef = useRef(0);
   const updateSeqRef = useRef(0);
@@ -729,11 +884,18 @@ export function ArcProvider({
         }
         return next;
       };
+      const prevHead = appliedHeadRef.current ?? resolveHead(stateRef.current.chain, stateRef.current.headByID);
       const headByID = mergeHeads(stateRef.current.headByID);
       if (frame.heads) {
-        applyHead(resolveHead(frame.chain, headByID));
+        let nextHead = resolveHead(frame.chain, headByID);
+        if (routeError && !nextHead.title && frame.title) {
+          nextHead = { ...nextHead, title: frame.title };
+        }
+        applyHead(nextHead, prevHead);
+        appliedHeadRef.current = nextHead;
       } else if (frame.title) {
         document.title = frame.title;
+        appliedHeadRef.current = { ...prevHead, title: frame.title };
       }
       if (history !== "none" && typeof window !== "undefined" && window.history) {
         if (history === "replace") {

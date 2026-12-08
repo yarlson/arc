@@ -1,7 +1,9 @@
 package arc
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,13 +17,46 @@ import (
 	"time"
 )
 
-// Head defines dynamic document metadata rendered into <head> on initial GET.
+// HeadTag represents a custom <meta> element rendered in <head>.
+// Set Name (for example "theme-color") or Property (for example "article:author")
+// alongside Content.
+type HeadTag struct {
+	Name     string `json:"name,omitempty"`
+	Property string `json:"property,omitempty"`
+	Content  string `json:"content,omitempty"`
+}
+
+// HeadLink represents a custom <link> element rendered in <head>.
+type HeadLink struct {
+	Rel         string `json:"rel,omitempty"`
+	Href        string `json:"href,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Sizes       string `json:"sizes,omitempty"`
+	Media       string `json:"media,omitempty"`
+	As          string `json:"as,omitempty"`
+	CrossOrigin string `json:"crossOrigin,omitempty"`
+}
+
+// Head defines dynamic document metadata rendered into <head> on initial GET
+// and synchronized on client-side soft navigation.
 type Head struct {
-	Title       string
-	Description string
-	Canonical   string
-	OGTitle     string
-	OGImage     string
+	Title         string
+	Description   string
+	Canonical     string
+	OGTitle       string
+	OGImage       string
+	TitleTemplate string     `json:",omitempty"`
+	Robots        string     `json:",omitempty"`
+	OGDescription string     `json:",omitempty"`
+	OGType        string     `json:",omitempty"`
+	OGURL         string     `json:",omitempty"`
+	TwitterCard   string     `json:",omitempty"`
+	Lang          string     `json:",omitempty"`
+	Dir           string     `json:",omitempty"`
+	HTMLClass     string     `json:",omitempty"`
+	Meta          []HeadTag  `json:",omitempty"`
+	Links         []HeadLink `json:",omitempty"`
+	JSONLD        any        `json:",omitempty"`
 }
 
 // RedirectError signals that a loader or action wants to redirect the client.
@@ -300,6 +335,9 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 		if stream != nil {
 			stream.setMaxRouteIdx(start - 1)
 		}
+		if q, ok := r.Context().Value(afterQueueKey{}).(*afterQueue); ok && q != nil {
+			q.setMaxRouteIdx(start - 1)
+		}
 		for j := start; j < len(routeCancels); j++ {
 			if routeCancels[j] != nil {
 				routeCancels[j]()
@@ -378,6 +416,7 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			respLimit = limit + 1
 		}
 		res.response = mergeResponders(responders[:respLimit])
+		var headsInOrder []Head
 		for i := 0; i < limit; i++ {
 			if skipped[i] {
 				continue
@@ -388,9 +427,10 @@ func (a *App) runChain(ctx context.Context, r *http.Request, leaf *Route, loaded
 			if node.meta != nil {
 				h := node.meta(results[i].Data)
 				res.heads[node.ID] = h
-				res.head = mergeHead(res.head, h)
+				headsInOrder = append(headsInOrder, h)
 			}
 		}
+		res.head = resolveHead(headsInOrder)
 		return res
 	}
 
@@ -451,21 +491,109 @@ func callerSource(skip int) string {
 	return fmt.Sprintf("%s:%d", file, line)
 }
 
-func mergeHead(base, next Head) Head {
-	if next.Title != "" {
-		base.Title = next.Title
+func resolveHead(heads []Head) Head {
+	var base Head
+	var activeTemplate string
+	var metaList []HeadTag
+	metaIndex := make(map[string]int)
+	var linksList []HeadLink
+
+	for _, next := range heads {
+		if next.Title != "" {
+			if activeTemplate != "" {
+				base.Title = strings.Replace(activeTemplate, "%s", next.Title, 1)
+			} else {
+				base.Title = next.Title
+			}
+		}
+		if next.TitleTemplate != "" {
+			activeTemplate = next.TitleTemplate
+			base.TitleTemplate = next.TitleTemplate
+		}
+		if next.Description != "" {
+			base.Description = next.Description
+		}
+		if next.Canonical != "" {
+			base.Canonical = next.Canonical
+		}
+		if next.Robots != "" {
+			base.Robots = next.Robots
+		}
+		if next.OGTitle != "" {
+			base.OGTitle = next.OGTitle
+		}
+		if next.OGDescription != "" {
+			base.OGDescription = next.OGDescription
+		}
+		if next.OGType != "" {
+			base.OGType = next.OGType
+		}
+		if next.OGURL != "" {
+			base.OGURL = next.OGURL
+		}
+		if next.OGImage != "" {
+			base.OGImage = next.OGImage
+		}
+		if next.TwitterCard != "" {
+			base.TwitterCard = next.TwitterCard
+		}
+		if next.Lang != "" {
+			base.Lang = next.Lang
+		}
+		if next.Dir != "" {
+			base.Dir = next.Dir
+		}
+		if next.HTMLClass != "" {
+			base.HTMLClass = next.HTMLClass
+		}
+		for _, tag := range next.Meta {
+			if tag.Name == "" && tag.Property == "" {
+				continue
+			}
+			var key string
+			if tag.Name != "" {
+				key = "name:" + tag.Name
+			} else {
+				key = "property:" + tag.Property
+			}
+			if idx, ok := metaIndex[key]; ok {
+				metaList[idx] = tag
+			} else {
+				metaIndex[key] = len(metaList)
+				metaList = append(metaList, tag)
+			}
+		}
+		for _, link := range next.Links {
+			if link.Rel == "" || link.Href == "" {
+				continue
+			}
+			linksList = append(linksList, link)
+		}
+		if hasJSONLD(next.JSONLD) {
+			base.JSONLD = next.JSONLD
+		}
 	}
-	if next.Description != "" {
-		base.Description = next.Description
+	if len(metaList) > 0 {
+		base.Meta = metaList
 	}
-	if next.Canonical != "" {
-		base.Canonical = next.Canonical
-	}
-	if next.OGTitle != "" {
-		base.OGTitle = next.OGTitle
-	}
-	if next.OGImage != "" {
-		base.OGImage = next.OGImage
+	if len(linksList) > 0 {
+		base.Links = linksList
 	}
 	return base
+}
+
+func hasJSONLD(v any) bool {
+	if v == nil {
+		return false
+	}
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return !rv.IsNil()
+	}
+	return true
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -25,18 +26,24 @@ type App struct {
 	notFoundRoute    *Route
 	actions          []registeredAction
 	actionsByName    map[string]registeredAction
+	middleware       []func(http.Handler) http.Handler
 	actionMiddleware []func(http.Handler) http.Handler
+	cspNonce         func(*http.Request) string
 	entryJS          string
 	entryCSS         []string
 	assetsConfigured bool
+	publicFS         fs.FS
+	publicFiles      map[string]publicFile
 	devServerURL     string
 	devEntry         string
 	// devGeneration identifies the `arc dev` build that runs this process.
-	devGeneration  string
-	maxActionBytes int64
-	csrf           *http.CrossOriginProtection
-	logger         *slog.Logger
-	hooks          Hooks
+	devGeneration   string
+	maxActionBytes  int64
+	shutdownTimeout time.Duration
+	csrf            *http.CrossOriginProtection
+	logger          *slog.Logger
+	hooks           Hooks
+	after           *afterTracker
 }
 
 // Option configures an App instance.
@@ -48,6 +55,41 @@ func WithEntry(jsPath string, cssPaths ...string) Option {
 		a.entryJS = jsPath
 		a.entryCSS = append([]string(nil), cssPaths...)
 		a.assetsConfigured = true
+	}
+}
+
+// WithMiddleware attaches standard net/http middleware that runs inside
+// CrossOriginProtection for every request handled by App (pages, NotFoundPage,
+// actions, static assets, and custom Handle routes).
+func WithMiddleware(mw ...func(http.Handler) http.Handler) Option {
+	return func(a *App) {
+		for _, fn := range mw {
+			if fn != nil {
+				a.middleware = append(a.middleware, fn)
+			}
+		}
+	}
+}
+
+// WithTrustedOrigins registers cross-origin origins allowed by Go's
+// CrossOriginProtection (each formatted as "scheme://host[:port]").
+// Invalid origins panic at startup.
+func WithTrustedOrigins(origins ...string) Option {
+	return func(a *App) {
+		for _, origin := range origins {
+			if err := a.csrf.AddTrustedOrigin(origin); err != nil {
+				panic(fmt.Sprintf("arc: invalid trusted origin %q: %v", origin, err))
+			}
+		}
+	}
+}
+
+// WithCSPNonce configures a per-request Content-Security-Policy nonce source.
+// When fn returns a non-empty nonce, arc adds an escaped nonce attribute to
+// every script tag it renders (shell, streamed deferred chunks, and dev error pages).
+func WithCSPNonce(fn func(*http.Request) string) Option {
+	return func(a *App) {
+		a.cspNonce = fn
 	}
 }
 
@@ -85,15 +127,17 @@ func WithLogger(logger *slog.Logger) Option {
 // New constructs an App using Go's standard ServeMux and CrossOriginProtection.
 func New(opts ...Option) *App {
 	a := &App{
-		mux:            http.NewServeMux(),
-		pageMux:        http.NewServeMux(),
-		routesByID:     make(map[string]*Route),
-		actionsByName:  make(map[string]registeredAction),
-		entryJS:        "/assets/entry.js",
-		devEntry:       "src/main.tsx",
-		maxActionBytes: defaultMaxActionBytes,
-		csrf:           http.NewCrossOriginProtection(),
-		logger:         slog.Default(),
+		mux:             http.NewServeMux(),
+		pageMux:         http.NewServeMux(),
+		routesByID:      make(map[string]*Route),
+		actionsByName:   make(map[string]registeredAction),
+		entryJS:         "/assets/entry.js",
+		devEntry:        "src/main.tsx",
+		maxActionBytes:  defaultMaxActionBytes,
+		shutdownTimeout: defaultShutdownTimeout,
+		csrf:            http.NewCrossOriginProtection(),
+		logger:          slog.Default(),
+		after:           newAfterTracker(),
 	}
 	a.mux.HandleFunc("POST /_arc/action/{name}", a.handleAction)
 	for _, opt := range opts {
@@ -105,8 +149,11 @@ func New(opts ...Option) *App {
 // Handler returns the root http.Handler protected by Go's CrossOriginProtection.
 func (a *App) Handler() http.Handler {
 	var root http.Handler = a.mux
-	if a.notFoundRoute != nil {
-		notFoundHandler := a.pageHandler(a.notFoundRoute, http.StatusNotFound)
+	if a.notFoundRoute != nil || len(a.publicFiles) > 0 {
+		var notFoundHandler http.Handler
+		if a.notFoundRoute != nil {
+			notFoundHandler = a.pageHandler(a.notFoundRoute, http.StatusNotFound)
+		}
 		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h, pattern := a.mux.Handler(r)
 			if pattern != "" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
@@ -116,8 +163,16 @@ func (a *App) Handler() http.Handler {
 			probe := &responseProbe{header: make(http.Header)}
 			h.ServeHTTP(probe, r)
 			if probe.code == http.StatusNotFound {
-				notFoundHandler.ServeHTTP(w, r)
-				return
+				if strings.Count(r.URL.EscapedPath(), "/") == strings.Count(r.URL.Path, "/") {
+					if pf, ok := a.publicFiles[r.URL.Path]; ok {
+						a.servePublicFile(w, r, pf)
+						return
+					}
+				}
+				if notFoundHandler != nil {
+					notFoundHandler.ServeHTTP(w, r)
+					return
+				}
 			}
 			for k, vals := range probe.header {
 				w.Header()[k] = append([]string(nil), vals...)
@@ -130,7 +185,23 @@ func (a *App) Handler() http.Handler {
 			}
 		})
 	}
+	if len(a.middleware) > 0 {
+		root = wrapMiddleware(root, a.middleware)
+	}
+	inner := root
+	root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := newAfterQueue(a, r.URL.Path)
+		inner.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), afterQueueKey{}, q)))
+		q.flush()
+	})
 	return a.csrf.Handler(root)
+}
+
+func (a *App) requestNonce(r *http.Request) string {
+	if a.cspNonce == nil {
+		return ""
+	}
+	return a.cspNonce(r)
 }
 
 type responseProbe struct {
@@ -346,7 +417,7 @@ func (a *App) Handle(pattern string, h http.Handler) {
 }
 
 var shellTmpl = template.Must(template.New("arc-shell").Parse(`<!doctype html>
-<html lang="en">
+<html lang="{{.Lang}}"{{- if .Head.Dir}} dir="{{.Head.Dir}}"{{- end}}{{- if .Head.HTMLClass}} class="{{.Head.HTMLClass}}"{{- end}}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -356,30 +427,58 @@ var shellTmpl = template.Must(template.New("arc-shell").Parse(`<!doctype html>
   {{- if .Head.Description}}
   <meta name="description" content="{{.Head.Description}}">
   {{- end}}
+  {{- if .Head.Robots}}
+  <meta name="robots" content="{{.Head.Robots}}">
+  {{- end}}
   {{- if .Head.Canonical}}
   <link rel="canonical" href="{{.Head.Canonical}}">
   {{- end}}
   {{- if .Head.OGTitle}}
   <meta property="og:title" content="{{.Head.OGTitle}}">
   {{- end}}
+  {{- if .Head.OGDescription}}
+  <meta property="og:description" content="{{.Head.OGDescription}}">
+  {{- end}}
+  {{- if .Head.OGType}}
+  <meta property="og:type" content="{{.Head.OGType}}">
+  {{- end}}
+  {{- if .Head.OGURL}}
+  <meta property="og:url" content="{{.Head.OGURL}}">
+  {{- end}}
   {{- if .Head.OGImage}}
   <meta property="og:image" content="{{.Head.OGImage}}">
+  {{- end}}
+  {{- if .Head.TwitterCard}}
+  <meta name="twitter:card" content="{{.Head.TwitterCard}}">
+  {{- end}}
+  {{- range .Head.Meta}}
+  {{- if or .Name .Property}}
+  <meta data-arc-head="1"{{- if .Name}} name="{{.Name}}"{{- end}}{{- if .Property}} property="{{.Property}}"{{- end}} content="{{.Content}}">
+  {{- end}}
+  {{- end}}
+  {{- range .Head.Links}}
+  {{- if and .Rel .Href}}
+  <link data-arc-head="1" rel="{{.Rel}}" href="{{.Href}}"{{- if .Type}} type="{{.Type}}"{{- end}}{{- if .Sizes}} sizes="{{.Sizes}}"{{- end}}{{- if .Media}} media="{{.Media}}"{{- end}}{{- if .As}} as="{{.As}}"{{- end}}{{- if .CrossOrigin}} crossorigin="{{.CrossOrigin}}"{{- end}}>
+  {{- end}}
+  {{- end}}
+  {{- if .JSONLD}}
+  <script data-arc-head="1"{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="application/ld+json">{{.JSONLD}}</script>
   {{- end}}
   {{- range .CSS}}
   <link rel="stylesheet" href="{{.}}">
   {{- end}}
   {{- if .DevOrigin}}
-  <script type="module">import RefreshRuntime from "{{.DevOrigin}}/@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>(type)=>type;window.__vite_plugin_react_preamble_installed__=true;</script>
-  <script type="module" src="{{.DevOrigin}}/@vite/client"></script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="module">import RefreshRuntime from "{{.DevOrigin}}/@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>(type)=>type;window.__vite_plugin_react_preamble_installed__=true;</script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="module" src="{{.DevOrigin}}/@vite/client"></script>
   {{- else if .EntryJS}}
   <link rel="modulepreload" href="{{.EntryJS}}">
   {{- end}}
 </head>
 <body>
   <div id="root"></div>
-  <script>window.__ARC_INIT__={{.InitJSON}};window.__ARC_DEFER__=[];window.__ARC_PUSH__=function(f){window.__ARC_DEFER__.push(f)};</script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}}>window.__ARC_INIT__={{.InitJSON}};window.__ARC_DEFER__=[];window.__ARC_PUSH__=function(f){window.__ARC_DEFER__.push(f)};</script>
   {{- if .EntryJS}}
-  <script type="module" src="{{.EntryJS}}"></script>
+  <script{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="module" src="{{.EntryJS}}"></script>
   {{- end}}
 `))
 
@@ -491,7 +590,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 			stream.closeWhenDone()
 			rc := http.NewResponseController(w)
 			enc := json.NewEncoder(w)
-			frame := a.errorFramePayload(r, res, a.statusErrorPayload(err, statusErr))
+			frame := a.errorFramePayload(r, res, statusErr.Status, a.statusErrorPayload(err, statusErr))
 			if err := enc.Encode(frame); err != nil {
 				return
 			}
@@ -505,7 +604,7 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "error", "error": withSnippet(f)})
 			_ = http.NewResponseController(w).Flush()
 		} else {
-			_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, map[string]any{
+			_ = json.NewEncoder(w).Encode(a.errorFramePayload(r, res, http.StatusInternalServerError, map[string]any{
 				"status":  http.StatusInternalServerError,
 				"message": "loader error",
 				"route":   f.Route,
@@ -528,17 +627,51 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 // headPayload is the client encoding of Head. Head itself keeps the default
 // encoding that apps may already depend on.
 type headPayload struct {
-	Title       string `json:"title,omitempty"`
-	Description string `json:"description,omitempty"`
-	Canonical   string `json:"canonical,omitempty"`
-	OGTitle     string `json:"ogTitle,omitempty"`
-	OGImage     string `json:"ogImage,omitempty"`
+	Title         string     `json:"title,omitempty"`
+	TitleTemplate string     `json:"titleTemplate,omitempty"`
+	Description   string     `json:"description,omitempty"`
+	Canonical     string     `json:"canonical,omitempty"`
+	Robots        string     `json:"robots,omitempty"`
+	OGTitle       string     `json:"ogTitle,omitempty"`
+	OGDescription string     `json:"ogDescription,omitempty"`
+	OGType        string     `json:"ogType,omitempty"`
+	OGURL         string     `json:"ogUrl,omitempty"`
+	OGImage       string     `json:"ogImage,omitempty"`
+	TwitterCard   string     `json:"twitterCard,omitempty"`
+	Lang          string     `json:"lang,omitempty"`
+	Dir           string     `json:"dir,omitempty"`
+	HTMLClass     string     `json:"htmlClass,omitempty"`
+	Meta          []HeadTag  `json:"meta,omitempty"`
+	Links         []HeadLink `json:"links,omitempty"`
+	JSONLD        any        `json:"jsonLd,omitempty"`
 }
 
 func headPayloads(heads map[string]Head) map[string]headPayload {
 	out := make(map[string]headPayload, len(heads))
 	for id, h := range heads {
-		out[id] = headPayload(h)
+		var jsonLD any
+		if hasJSONLD(h.JSONLD) {
+			jsonLD = h.JSONLD
+		}
+		out[id] = headPayload{
+			Title:         h.Title,
+			TitleTemplate: h.TitleTemplate,
+			Description:   h.Description,
+			Canonical:     h.Canonical,
+			Robots:        h.Robots,
+			OGTitle:       h.OGTitle,
+			OGDescription: h.OGDescription,
+			OGType:        h.OGType,
+			OGURL:         h.OGURL,
+			OGImage:       h.OGImage,
+			TwitterCard:   h.TwitterCard,
+			Lang:          h.Lang,
+			Dir:           h.Dir,
+			HTMLClass:     h.HTMLClass,
+			Meta:          h.Meta,
+			Links:         h.Links,
+			JSONLD:        jsonLD,
+		}
 	}
 	return out
 }
@@ -575,11 +708,13 @@ func (a *App) initPayload(r *http.Request, res chainResult, frame bool, routeErr
 	return p
 }
 
-func (a *App) errorFramePayload(r *http.Request, res chainResult, routeErr any) map[string]any {
+func (a *App) errorFramePayload(r *http.Request, res chainResult, status int, routeErr any) map[string]any {
 	p := a.initPayload(r, res, false, routeErr)
 	p["kind"] = "error"
 	if res.head.Title != "" {
 		p["title"] = res.head.Title
+	} else if status != 0 {
+		p["title"] = fmt.Sprintf("%d %s", status, http.StatusText(status))
 	}
 	return p
 }
@@ -629,6 +764,27 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 		return
 	}
 
+	head := res.head
+	if routeErr != nil && head.Title == "" {
+		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
+	}
+	var jsonLD template.JS
+	if hasJSONLD(head.JSONLD) {
+		jsonLD, err = safeScriptJSON(head.JSONLD)
+		if err != nil {
+			stream.abort()
+			http.Error(w, "failed to serialize head metadata", http.StatusInternalServerError)
+			return
+		}
+		if strings.TrimSpace(string(jsonLD)) == "null" {
+			jsonLD = ""
+		}
+	}
+	lang := head.Lang
+	if lang == "" {
+		lang = "en"
+	}
+
 	// Emit modulepreload on 200 OK rather than 103 Early Hints so httptest.ResponseRecorder works cleanly.
 	if status == http.StatusOK && !a.devMode() && a.entryJS != "" {
 		w.Header().Add("Link", fmt.Sprintf("<%s>; rel=modulepreload", a.entryJS))
@@ -636,23 +792,23 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 
-	head := res.head
-	if routeErr != nil && head.Title == "" {
-		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
-	}
-
+	nonce := a.requestNonce(r)
 	rc := http.NewResponseController(w)
 	if err := shellTmpl.Execute(w, map[string]any{
 		"Head":      head,
+		"Lang":      lang,
+		"JSONLD":    jsonLD,
 		"EntryJS":   a.entryJS,
 		"CSS":       a.entryCSS,
 		"DevOrigin": a.devServerURL,
 		"InitJSON":  initJSON,
+		"Nonce":     nonce,
 	}); err != nil {
 		return
 	}
 	_ = rc.Flush()
 
+	escapedNonce := template.HTMLEscapeString(nonce)
 	for {
 		select {
 		case <-r.Context().Done():
@@ -670,7 +826,13 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 			if err != nil {
 				continue
 			}
-			if _, err := fmt.Fprintf(w, "<script>__ARC_PUSH__(%s)</script>\n", chunkJSON); err != nil {
+			var writeErr error
+			if escapedNonce != "" {
+				_, writeErr = fmt.Fprintf(w, "<script nonce=\"%s\">__ARC_PUSH__(%s)</script>\n", escapedNonce, chunkJSON)
+			} else {
+				_, writeErr = fmt.Fprintf(w, "<script>__ARC_PUSH__(%s)</script>\n", chunkJSON)
+			}
+			if writeErr != nil {
 				return
 			}
 			_ = rc.Flush()

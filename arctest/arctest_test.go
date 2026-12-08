@@ -110,3 +110,19 @@ func TestDecodeNDJSONParsesActionInitDeferRedirectAndErrorFrames(t *testing.T) {
 		t.Fatalf("unexpected redirect frame: %+v", redirStream.Redirect)
 	}
 }
+
+func TestRunLoaderDrainsAfterTasks(t *testing.T) {
+	ran := false
+	res := arctest.RunLoader(t, func(ctx context.Context, w *arc.Responder, r *http.Request) (string, error) {
+		arc.After(ctx, func(bg context.Context) {
+			ran = true
+		})
+		return "ok", nil
+	}, nil)
+	if res.Err != nil || res.Data != "ok" {
+		t.Fatalf("unexpected loader result: %+v", res)
+	}
+	if !ran {
+		t.Fatal("expected arctest.RunLoader to drain arc.After tasks before returning")
+	}
+}

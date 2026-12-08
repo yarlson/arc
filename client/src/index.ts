@@ -20,6 +20,8 @@ export type {
   ActionResult,
   ArcError,
   ArcHead,
+  ArcHeadLink,
+  ArcHeadTag,
   ArcHref,
   DevInfo,
   FormProps,

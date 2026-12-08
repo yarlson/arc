@@ -19,11 +19,13 @@ When a request hits `/projects/42/tasks`:
 2. Go runs `loadRoot`, `loadProject`, and `loadTasks` in parallel goroutines.
 3. Each loader receives `(ctx context.Context, w *arc.Responder, r *http.Request)` (with `r.PathValue("id")` populated by `http.ServeMux`).
 4. Loaders emit headers, cookies, and cache policies via their own `*arc.Responder` (`w.SetHeader`, `w.AddHeader`, `w.SetCookie`, `w.SetCacheControl`); `arc` merges them deterministically from root to leaf.
-5. Explicit status errors (`arc.NotFound`, `arc.Forbidden`, `arc.Error`) preserve succeeded parent layouts and render inside route error boundaries. Unexpected errors and panics are logged and return HTTP 500 without leaking details in production; in [dev mode](dev-tools.md), the response carries the message and stack trace for the error overlay.
+5. Explicit status errors (`arc.NotFound`, `arc.Unauthorized`, `arc.Forbidden`, `arc.Error`) preserve succeeded parent layouts and render inside route error boundaries. Unexpected errors and panics are logged and return HTTP 500 without leaking details in production; in [dev mode](dev-tools.md), the response carries the message and stack trace for the error overlay.
 
-## Route Middleware
+## App and Route Middleware
 
-Attach standard `func(http.Handler) http.Handler` middleware with `arc.Use(...)` on any `arc.Layout` or `arc.Page`:
+Attach app-wide `func(http.Handler) http.Handler` middleware with `arc.WithMiddleware(mw...)` when constructing `arc.New(...)`. App middleware runs inside `CrossOriginProtection` on every request handled by `App` (pages, `NotFoundPage`, actions, static assets, and custom `app.Handle` routes), and runs once per request even during action revalidation.
+
+Attach route-scoped middleware with `arc.Use(...)` on any `arc.Layout` or `arc.Page`:
 
 ```go
 protected := arc.Layout(app, "/admin", "admin", loadAdmin,
@@ -63,7 +65,7 @@ You can also set a static route cache policy with `arc.Cache(arc.CacheControl{..
 
 ## Status Errors, Error Boundaries, and 404 Catch-All
 
-Return `arc.NotFound("post not found")`, `arc.Forbidden("members only")`, or `arc.Error(status, message)` from any loader. Succeeded parent layouts remain mounted while the failing route renders its error boundary with the real HTTP status code (`404`, `403`, etc.).
+Return `arc.NotFound("post not found")`, `arc.Unauthorized("sign in")`, `arc.Forbidden("members only")`, or `arc.Error(status, message)` from any loader. Succeeded parent layouts remain mounted while the failing route renders its error boundary with the real HTTP status code (`404`, `401`, `403`, etc.).
 
 Register a custom React 404 page for unmatched `GET`/`HEAD` requests with `arc.NotFoundPage` (register the home page with `"/{$}"` so unmatched paths reach it):
 
@@ -87,21 +89,40 @@ Error boundaries catch both loader status errors and render/`Defer[T]` errors, b
 
 ## Dynamic `<head>` Metadata
 
-Attach `arc.Meta` to any layout or page. Child metadata fields override parent fields:
+Attach `arc.Meta` to any layout or page. Child metadata fields override parent fields, `TitleTemplate` (such as `"%s · Arc"`) formats descendant page titles across both initial HTML and soft navigations (including reused layouts), `Meta` tags merge by `Name`/`Property`, and `Links` accumulate from root to leaf:
 
 ```go
+root := arc.Layout(app, "/", "root", loadRoot,
+    arc.Meta(func(s SiteData) arc.Head {
+        return arc.Head{
+            Title:         "Arc Blog",
+            TitleTemplate: "%s · Arc Blog",
+            Lang:          "en",
+            Links:         []arc.HeadLink{{Rel: "icon", Href: "/favicon.ico"}},
+        }
+    }),
+)
+
 arc.Page(app, "/posts/{slug}", "post", loadPost,
     arc.Parent(root),
     arc.Meta(func(p PostData) arc.Head {
         return arc.Head{
-            Title:       p.Title + " · Arc Blog",
-            Description: p.Description,
-            Canonical:   "https://example.com/posts/" + p.Slug,
-            OGTitle:     p.Title,
+            Title:         p.Title, // renders as "<p.Title> · Arc Blog"
+            Description:   p.Description,
+            Robots:        "index, follow",
+            Canonical:     "https://example.com/posts/" + p.Slug,
+            OGTitle:       p.Title,
+            OGDescription: p.Description,
+            OGType:        "article",
+            OGURL:         "https://example.com/posts/" + p.Slug,
+            TwitterCard:   "summary_large_image",
+            JSONLD:        map[string]any{"@context": "https://schema.org", "@type": "Article", "headline": p.Title},
         }
     }),
 )
 ```
+
+`arc.Head` also supports `Dir`, `HTMLClass`, `Meta []arc.HeadTag`, `Links []arc.HeadLink`, and `JSONLD` (escaped safely for `<script type="application/ld+json">` and tagged with your CSP nonce when `arc.WithCSPNonce` is set).
 
 ## Redirects
 
@@ -140,4 +161,4 @@ const prefetch = usePrefetch();
 - `revalidate()` reloads every loader for the current URL, including layouts, and keeps component state.
 - `error` is set when a soft navigation or revalidation fails, for example with HTTP 404 or 500, and is cleared by the next successful one.
 - A route ID that Go returns but `defineRoutes` does not contain throws an error that names the route.
-- Soft navigation updates `<title>`, `<meta name="description">`, `<link rel="canonical">`, and the `og:title` and `og:image` tags from `arc.Meta`. Fields from layouts that the navigation did not reload stay in effect.
+- Soft navigation updates `<title>` (including inherited `TitleTemplate`), `<html>` attributes (`Lang`, `Dir`, `HTMLClass`), standard SEO/OpenGraph/Twitter tags, and arc-managed `Meta`, `Links`, and `JSONLD` elements without disturbing non-arc tags. Fields from layouts that the navigation did not reload stay in effect.

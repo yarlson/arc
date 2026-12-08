@@ -2639,3 +2639,300 @@ describe("slice 1 reliability fixes", () => {
     await app.unmount();
   });
 });
+
+describe("rich head, TitleTemplate, and managed head tags", () => {
+  test("resolveHead and soft nav compose TitleTemplate from reused layout, sync html attrs, and clean managed tags without touching non-arc tags", async () => {
+    document.head.innerHTML = [
+      `<meta charset="utf-8">`,
+      `<link rel="stylesheet" href="/assets/app.css">`,
+      `<title>Arc Home</title>`,
+      `<meta data-arc-head="1" name="theme-color" content="#111111">`,
+      `<link data-arc-head="1" rel="icon" href="/favicon.ico">`,
+      `<script data-arc-head="1" type="application/ld+json">{"@type":"WebSite"}</script>`,
+    ].join("");
+    document.documentElement.setAttribute("lang", "en");
+    document.documentElement.removeAttribute("dir");
+    document.documentElement.className = "dark theme-landing";
+
+    function Root() {
+      return (
+        <div>
+          <Link data-testid="to-post" to="/posts/1">Post</Link>
+          <Link data-testid="to-plain" to="/plain">Plain</Link>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/posts/1") {
+        // Root layout is reused (omitted from frame.heads); child uses $& in title to verify safe replace.
+        return ndjson({
+          kind: "init",
+          url: "/posts/1",
+          chain: ["root", "post"],
+          matches: [{ id: "post", data: {} }],
+          heads: {
+            post: {
+              title: "Save $& 50%",
+              description: "Post desc",
+              robots: "noindex",
+              ogDescription: "OG post desc",
+              ogType: "article",
+              ogUrl: "https://example.com/posts/1",
+              twitterCard: "summary_large_image",
+              lang: "fr",
+              dir: "rtl",
+              htmlClass: "article-view",
+              meta: [
+                { name: "theme-color", content: "#222222" },
+                { property: "article:author", content: "Ada" },
+              ],
+              links: [{ rel: "alternate", href: "/rss.xml", type: "application/rss+xml" }],
+              jsonLd: { "@context": "https://schema.org", "@type": "Article", headline: "Save $& 50%" },
+            },
+          },
+        });
+      }
+      return ndjson({
+        kind: "init",
+        url: "/plain",
+        chain: ["root", "plain"],
+        matches: [{ id: "plain", data: {} }],
+        heads: {},
+      });
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: Root, home: () => null, post: () => null, plain: () => null })}
+        initialPayload={{
+          url: "/",
+          chain: ["root", "home"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "home", data: {} },
+          ],
+          heads: {
+            root: {
+              title: "Arc Home",
+              titleTemplate: "%s · Arc",
+              meta: [{ name: "theme-color", content: "#111111" }],
+              links: [{ rel: "icon", href: "/favicon.ico" }],
+            },
+            home: {
+              htmlClass: "theme-landing",
+              jsonLd: { "@type": "WebSite" },
+            },
+          },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Navigate to /posts/1 -> TitleTemplate from reused root layout composes safely with $& in title.
+    await app.click("to-post");
+    expect(document.title).toBe("Save $& 50% · Arc");
+    expect(document.documentElement.getAttribute("lang")).toBe("fr");
+    expect(document.documentElement.getAttribute("dir")).toBe("rtl");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(document.documentElement.classList.contains("theme-landing")).toBe(false);
+    expect(document.documentElement.classList.contains("article-view")).toBe(true);
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute("content")).toBe("noindex");
+    expect(document.head.querySelector('meta[property="og:description"]')?.getAttribute("content")).toBe("OG post desc");
+    expect(document.head.querySelector('meta[property="og:type"]')?.getAttribute("content")).toBe("article");
+    expect(document.head.querySelector('meta[property="og:url"]')?.getAttribute("content")).toBe("https://example.com/posts/1");
+    expect(document.head.querySelector('meta[name="twitter:card"]')?.getAttribute("content")).toBe("summary_large_image");
+    // Managed meta deduplicates theme-color (child wins) and adds article:author.
+    const themeMetas = document.head.querySelectorAll('meta[data-arc-head="1"][name="theme-color"]');
+    expect(themeMetas.length).toBe(1);
+    expect(themeMetas[0].getAttribute("content")).toBe("#222222");
+    expect(document.head.querySelector('meta[data-arc-head="1"][property="article:author"]')?.getAttribute("content")).toBe("Ada");
+    // Managed links keep root icon and append post rss alternate; non-arc stylesheet untouched.
+    expect(document.head.querySelector('link[rel="stylesheet"]')?.getAttribute("href")).toBe("/assets/app.css");
+    expect(document.head.querySelector('link[data-arc-head="1"][rel="icon"]')?.getAttribute("href")).toBe("/favicon.ico");
+    expect(document.head.querySelector('link[data-arc-head="1"][rel="alternate"]')?.getAttribute("href")).toBe("/rss.xml");
+    // Managed JSON-LD updated cleanly.
+    const ldScripts = document.head.querySelectorAll('script[data-arc-head="1"][type="application/ld+json"]');
+    expect(ldScripts.length).toBe(1);
+    expect(JSON.parse(ldScripts[0].textContent ?? "{}")).toEqual({
+      "@context": "https://schema.org",
+      "@type": "Article",
+      headline: "Save $& 50%",
+    });
+
+    // 2. Navigate to /plain (no child head) -> reverts to root title, resets lang/dir/htmlClass, keeps non-arc "dark" class and stylesheet.
+    await app.click("to-plain");
+    expect(document.title).toBe("Arc Home");
+    expect(document.documentElement.getAttribute("lang")).toBe("en");
+    expect(document.documentElement.hasAttribute("dir")).toBe(false);
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(document.documentElement.classList.contains("article-view")).toBe(false);
+    expect(document.head.querySelector('meta[name="robots"]')).toBeNull();
+    expect(document.head.querySelector('script[data-arc-head="1"][type="application/ld+json"]')).toBeNull();
+    expect(document.head.querySelector('link[rel="stylesheet"]')?.getAttribute("href")).toBe("/assets/app.css");
+    expect(document.head.querySelector('meta[data-arc-head="1"][name="theme-color"]')?.getAttribute("content")).toBe("#111111");
+
+    await app.unmount();
+  });
+
+  test("devtools HeadTab displays composed TitleTemplate, robots, twitterCard, and ogDescription", async () => {
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({ root: () => <Outlet />, post: () => null })}
+        initialPayload={{
+          url: "/posts/1",
+          chain: ["root", "post"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "post", data: {} },
+          ],
+          heads: {
+            root: { title: "Site", titleTemplate: "%s · Site" },
+            post: {
+              title: "Hello",
+              robots: "index, follow",
+              ogDescription: "Social desc",
+              twitterCard: "summary_large_image",
+            },
+          },
+          dev: devInfo(),
+        }}
+        fetchImpl={(async () => manifestResponse()) as unknown as typeof fetch}
+      />
+    );
+
+    const shadow = await openDevToolsTab("head");
+    const text = shadow.querySelector(".body")?.textContent ?? "";
+    expect(text).toContain("titleHello · Site");
+    expect(text).toContain("robotsindex, follow");
+    expect(text).toContain("twitterCardsummary_large_image");
+    expect(text).toContain("Social desc");
+    await app.unmount();
+  });
+
+  test("applyHead preserves standard tag when prior route used Head.Meta, cleans html attrs across suspended transitions, and applies error title fallback", async () => {
+    document.head.innerHTML = `<meta data-arc-head="1" name="robots" content="noindex">`;
+    document.documentElement.setAttribute("lang", "en");
+    document.documentElement.removeAttribute("dir");
+    document.documentElement.removeAttribute("class");
+
+    let releaseSuspend!: () => void;
+    const suspendGate = new Promise<void>((resolve) => {
+      releaseSuspend = resolve;
+    });
+    let suspendedOnce = false;
+    function SuspendedArPage() {
+      if (!suspendedOnce) {
+        throw suspendGate;
+      }
+      return <span>AR</span>;
+    }
+
+    function Root() {
+      return (
+        <div>
+          <Link data-testid="to-std" to="/std">Std</Link>
+          <Link data-testid="to-ar" to="/ar">Ar</Link>
+          <Link data-testid="to-plain" to="/plain">Plain</Link>
+          <Link data-testid="to-401" to="/auth">Auth</Link>
+          <Outlet />
+        </div>
+      );
+    }
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/std") {
+        return ndjson({
+          kind: "init",
+          url: "/std",
+          chain: ["root", "std"],
+          matches: [{ id: "std", data: {} }],
+          heads: { std: { robots: "index, follow" } },
+        });
+      }
+      if (url === "/ar") {
+        return ndjson({
+          kind: "init",
+          url: "/ar",
+          chain: ["root", "ar"],
+          matches: [{ id: "ar", data: {} }],
+          heads: { ar: { lang: "ar", dir: "rtl", htmlClass: "rtl-page" } },
+        });
+      }
+      if (url === "/plain") {
+        return ndjson({
+          kind: "init",
+          url: "/plain",
+          chain: ["root", "plain"],
+          matches: [{ id: "plain", data: {} }],
+          heads: {},
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          kind: "error",
+          url: "/auth",
+          chain: ["root", "auth"],
+          matches: [],
+          heads: {},
+          title: "401 Unauthorized",
+          error: { status: 401, message: "sign in", route: "auth" },
+        }) + "\n",
+        { status: 401, headers: { "Content-Type": "application/x-ndjson; charset=utf-8" } }
+      );
+    }) as typeof fetch;
+
+    const app = await mount(
+      <ArcProvider
+        routes={defineRoutes({
+          root: Root,
+          start: () => null,
+          std: () => null,
+          ar: SuspendedArPage,
+          plain: () => null,
+          auth: () => null,
+        })}
+        initialPayload={{
+          url: "/",
+          chain: ["root", "start"],
+          matches: [
+            { id: "root", data: {} },
+            { id: "start", data: {} },
+          ],
+          heads: {
+            start: { meta: [{ name: "robots", content: "noindex" }] },
+          },
+        }}
+        fetchImpl={mockFetch}
+      />
+    );
+
+    // 1. Navigating from Head.Meta(robots) -> Head.Robots must NOT delete the new robots tag.
+    await app.click("to-std");
+    const robots = document.head.querySelector('meta[name="robots"]');
+    expect(robots?.getAttribute("content")).toBe("index, follow");
+    expect(robots?.hasAttribute("data-arc-head")).toBe(false);
+
+    // 2. Start suspended transition to /ar (applies lang/dir/htmlClass to DOM immediately), then navigate to /plain before /ar commits.
+    await app.click("to-ar");
+    expect(document.documentElement.getAttribute("lang")).toBe("ar");
+    expect(document.documentElement.getAttribute("dir")).toBe("rtl");
+    expect(document.documentElement.classList.contains("rtl-page")).toBe(true);
+
+    await app.click("to-plain");
+    expect(document.documentElement.getAttribute("lang")).toBe("en");
+    expect(document.documentElement.hasAttribute("dir")).toBe(false);
+    expect(document.documentElement.classList.contains("rtl-page")).toBe(false);
+
+    // 3. Empty-title 401 error frame falls back to server-provided status title matching SSR.
+    await app.click("to-401");
+    expect(document.title).toBe("401 Unauthorized");
+
+    suspendedOnce = true;
+    releaseSuspend();
+    await app.unmount();
+  });
+});

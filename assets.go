@@ -1,7 +1,11 @@
 package arc
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -10,6 +14,11 @@ import (
 	"strings"
 )
 
+type publicFile struct {
+	rel  string
+	etag string
+}
+
 type viteManifestEntry struct {
 	File    string   `json:"file"`
 	CSS     []string `json:"css"`
@@ -17,7 +26,9 @@ type viteManifestEntry struct {
 }
 
 // WithAssets configures embedded production assets built by Vite (expects
-// .vite/manifest.json or manifest.json and serves /assets/* with immutable caching).
+// .vite/manifest.json or manifest.json, serves /assets/* with immutable caching,
+// and serves non-internal root public/ files with ETag revalidation when no
+// explicit route matches).
 func WithAssets(fsys fs.FS) Option {
 	return func(a *App) {
 		if fsys == nil {
@@ -45,7 +56,90 @@ func WithAssets(fsys fs.FS) Option {
 				fileServer.ServeHTTP(w, r)
 			}))
 		}
+		a.publicFS = fsys
+		a.publicFiles = indexPublicFiles(fsys)
 	}
+}
+
+func hasDotSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func indexPublicFiles(fsys fs.FS) map[string]publicFile {
+	files := make(map[string]publicFile)
+	_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == "." {
+			return nil
+		}
+		if hasDotSegment(p) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if p == "assets" && d.IsDir() {
+			return fs.SkipDir
+		}
+		if d.IsDir() || p == "manifest.json" || p == "index.html" {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		f, err := fsys.Open(p)
+		if err != nil {
+			return nil
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		_ = f.Close()
+		if copyErr != nil {
+			return nil
+		}
+		sum := h.Sum(nil)
+		files["/"+p] = publicFile{
+			rel:  p,
+			etag: fmt.Sprintf(`"%x"`, sum[:16]),
+		}
+		return nil
+	})
+	if len(files) == 0 {
+		return nil
+	}
+	return files
+}
+
+func (a *App) servePublicFile(w http.ResponseWriter, r *http.Request, pf publicFile) {
+	f, err := a.publicFS.Open(pf.rel)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	var rs io.ReadSeeker
+	if seeker, ok := f.(io.ReadSeeker); ok {
+		rs = seeker
+	} else {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		rs = bytes.NewReader(data)
+	}
+	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
+	w.Header().Set("ETag", pf.etag)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), rs)
 }
 
 // WithDevServer configures Vite dev server HMR asset URLs for local development.

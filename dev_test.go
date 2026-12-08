@@ -362,3 +362,38 @@ func TestDevModeServesSameOriginModulesAndBuildGeneration(t *testing.T) {
 		t.Errorf("expected the error page to carry the build generation:\n%s", rec.Body.String())
 	}
 }
+
+func TestDevShellAndDevErrorPageApplyCSPNonce(t *testing.T) {
+	app := arc.New(
+		arc.WithDevServer("http://localhost:5173", "src/main.tsx"),
+		arc.WithLogger(slog.New(slog.DiscardHandler)),
+		arc.WithCSPNonce(func(r *http.Request) string { return "dev-nonce" }),
+	)
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	arc.Page(app, "/boom", "boom", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, errors.New("broken")
+	})
+
+	shellRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(shellRec, httptest.NewRequest("GET", "http://example.com/", nil))
+	shell := shellRec.Body.String()
+	for _, want := range []string{
+		`<script nonce="dev-nonce" type="module">import RefreshRuntime`,
+		`<script nonce="dev-nonce" type="module" src="http://localhost:5173/@vite/client"></script>`,
+		`<script nonce="dev-nonce">window.__ARC_INIT__=`,
+		`<script nonce="dev-nonce" type="module" src="http://localhost:5173/src/main.tsx"></script>`,
+	} {
+		if !strings.Contains(shell, want) {
+			t.Errorf("dev shell missing %q:\n%s", want, shell)
+		}
+	}
+
+	errRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(errRec, httptest.NewRequest("GET", "http://example.com/boom", nil))
+	errHTML := errRec.Body.String()
+	if !strings.Contains(errHTML, `<script nonce="dev-nonce">var g=`) {
+		t.Errorf("dev error page script missing nonce:\n%s", errHTML)
+	}
+}
