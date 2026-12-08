@@ -96,6 +96,7 @@ export interface ArcError {
   message: string;
   route?: string;
   action?: string;
+  query?: string;
   source?: string;
   /** The line that panicked. */
   location?: string;

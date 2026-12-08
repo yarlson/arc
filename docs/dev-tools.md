@@ -83,7 +83,7 @@ All commands accept `-pkg`, `-web`, and `-typegen-out`.
 - Installs the React Refresh preamble for `@vitejs/plugin-react`, so Fast Refresh works on pages that Go renders.
 - Sends the real message, route ID, registration `file:line`, panic location, stack trace, and the five source lines around the failing line for loader, `Defer[T]`, and action failures. In production, clients get only `loader error`, `deferred load failed`, or `action failed`.
 - Adds loader timings to every route payload.
-- Serves the route and action manifest at `GET /_arc/dev/manifest`, with a JSON example of each action's input. Production returns 404.
+- Serves the route, action, and query manifest at `GET /_arc/dev/manifest`, with a JSON example of each action and query input. Production returns 404.
 - Logs one line per page request with loader timings.
 
 ## Server logs
@@ -121,7 +121,7 @@ An **arc** button appears in the bottom-left corner. It opens a panel with four 
 | Tab | Shows |
 | :--- | :--- |
 | routes | the route tree from Go with the active chain, each route's Go type, loader time, path params, and loader data, plus a button that reloads all loaders |
-| network | each page load, soft navigation, prefetch, revalidation, and action, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
+| network | each page load, soft navigation, prefetch, revalidation, action, and query, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
 | actions | a log of action calls with input and output, and a form that sends JSON to any registered action, prefilled with the input type's zero value |
 | head | the resolved title (with `TitleTemplate`), SEO, Open Graph, Twitter, `<html>` attributes, custom tags, a share-card preview, and warnings such as a relative `ogImage` |
 

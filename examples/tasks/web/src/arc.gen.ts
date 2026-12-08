@@ -58,6 +58,9 @@ export interface ArcActions {
   "tasks.toggle": { input: ToggleTaskInput; output: Record<string, never> };
 }
 
+export interface ArcQueries {
+}
+
 export interface ArcParams {
   "root": Record<string, never>;
   "home": Record<string, never>;

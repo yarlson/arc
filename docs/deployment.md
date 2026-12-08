@@ -76,6 +76,10 @@ app := arc.New(arc.WithHooks(arc.Hooks{
         ctx, span := tracer.Start(ctx, "action:"+e.Name)
         return ctx, func(err error) { span.End() }
     },
+    OnQuery: func(ctx context.Context, e arc.QueryEvent) (context.Context, func(error)) {
+        ctx, span := tracer.Start(ctx, "query:"+e.Name)
+        return ctx, func(err error) { span.End() }
+    },
 }))
 ```
 

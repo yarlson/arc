@@ -33,6 +33,7 @@ interface ManifestAction {
 interface Manifest {
   routes: ManifestRoute[];
   actions: ManifestAction[];
+  queries?: ManifestAction[];
 }
 
 type Tab = "routes" | "network" | "actions" | "head";
@@ -484,7 +485,13 @@ function Overlay({ error, onClose }: { error: ArcError; onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const where = error.route ? `route ${error.route}` : error.action ? `action ${error.action}` : "";
+  const where = error.route
+    ? `route ${error.route}`
+    : error.action
+      ? `action ${error.action}`
+      : error.query
+        ? `query ${error.query}`
+        : "";
   return (
     <div className="overlay" onClick={onClose}>
       <div className="box" onClick={(e) => e.stopPropagation()}>
