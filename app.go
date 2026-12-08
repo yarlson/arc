@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -31,6 +32,8 @@ type App struct {
 	entryJS          string
 	entryCSS         []string
 	assetsConfigured bool
+	publicFS         fs.FS
+	publicFiles      map[string]publicFile
 	devServerURL     string
 	devEntry         string
 	// devGeneration identifies the `arc dev` build that runs this process.
@@ -142,8 +145,11 @@ func New(opts ...Option) *App {
 // Handler returns the root http.Handler protected by Go's CrossOriginProtection.
 func (a *App) Handler() http.Handler {
 	var root http.Handler = a.mux
-	if a.notFoundRoute != nil {
-		notFoundHandler := a.pageHandler(a.notFoundRoute, http.StatusNotFound)
+	if a.notFoundRoute != nil || len(a.publicFiles) > 0 {
+		var notFoundHandler http.Handler
+		if a.notFoundRoute != nil {
+			notFoundHandler = a.pageHandler(a.notFoundRoute, http.StatusNotFound)
+		}
 		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h, pattern := a.mux.Handler(r)
 			if pattern != "" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
@@ -153,8 +159,14 @@ func (a *App) Handler() http.Handler {
 			probe := &responseProbe{header: make(http.Header)}
 			h.ServeHTTP(probe, r)
 			if probe.code == http.StatusNotFound {
-				notFoundHandler.ServeHTTP(w, r)
-				return
+				if pf, ok := a.publicFiles[r.URL.Path]; ok {
+					a.servePublicFile(w, r, pf)
+					return
+				}
+				if notFoundHandler != nil {
+					notFoundHandler.ServeHTTP(w, r)
+					return
+				}
 			}
 			for k, vals := range probe.header {
 				w.Header()[k] = append([]string(nil), vals...)
@@ -393,7 +405,7 @@ func (a *App) Handle(pattern string, h http.Handler) {
 }
 
 var shellTmpl = template.Must(template.New("arc-shell").Parse(`<!doctype html>
-<html lang="en">
+<html lang="{{.Lang}}"{{- if .Head.Dir}} dir="{{.Head.Dir}}"{{- end}}{{- if .Head.HTMLClass}} class="{{.Head.HTMLClass}}"{{- end}}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -403,14 +415,42 @@ var shellTmpl = template.Must(template.New("arc-shell").Parse(`<!doctype html>
   {{- if .Head.Description}}
   <meta name="description" content="{{.Head.Description}}">
   {{- end}}
+  {{- if .Head.Robots}}
+  <meta name="robots" content="{{.Head.Robots}}">
+  {{- end}}
   {{- if .Head.Canonical}}
   <link rel="canonical" href="{{.Head.Canonical}}">
   {{- end}}
   {{- if .Head.OGTitle}}
   <meta property="og:title" content="{{.Head.OGTitle}}">
   {{- end}}
+  {{- if .Head.OGDescription}}
+  <meta property="og:description" content="{{.Head.OGDescription}}">
+  {{- end}}
+  {{- if .Head.OGType}}
+  <meta property="og:type" content="{{.Head.OGType}}">
+  {{- end}}
+  {{- if .Head.OGURL}}
+  <meta property="og:url" content="{{.Head.OGURL}}">
+  {{- end}}
   {{- if .Head.OGImage}}
   <meta property="og:image" content="{{.Head.OGImage}}">
+  {{- end}}
+  {{- if .Head.TwitterCard}}
+  <meta name="twitter:card" content="{{.Head.TwitterCard}}">
+  {{- end}}
+  {{- range .Head.Meta}}
+  {{- if or .Name .Property}}
+  <meta data-arc-head="1"{{- if .Name}} name="{{.Name}}"{{- end}}{{- if .Property}} property="{{.Property}}"{{- end}} content="{{.Content}}">
+  {{- end}}
+  {{- end}}
+  {{- range .Head.Links}}
+  {{- if and .Rel .Href}}
+  <link data-arc-head="1" rel="{{.Rel}}" href="{{.Href}}"{{- if .Type}} type="{{.Type}}"{{- end}}{{- if .Sizes}} sizes="{{.Sizes}}"{{- end}}{{- if .Media}} media="{{.Media}}"{{- end}}{{- if .As}} as="{{.As}}"{{- end}}{{- if .CrossOrigin}} crossorigin="{{.CrossOrigin}}"{{- end}}>
+  {{- end}}
+  {{- end}}
+  {{- if .JSONLD}}
+  <script data-arc-head="1"{{- if .Nonce}} nonce="{{.Nonce}}"{{- end}} type="application/ld+json">{{.JSONLD}}</script>
   {{- end}}
   {{- range .CSS}}
   <link rel="stylesheet" href="{{.}}">
@@ -575,17 +615,47 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 // headPayload is the client encoding of Head. Head itself keeps the default
 // encoding that apps may already depend on.
 type headPayload struct {
-	Title       string `json:"title,omitempty"`
-	Description string `json:"description,omitempty"`
-	Canonical   string `json:"canonical,omitempty"`
-	OGTitle     string `json:"ogTitle,omitempty"`
-	OGImage     string `json:"ogImage,omitempty"`
+	Title         string     `json:"title,omitempty"`
+	TitleTemplate string     `json:"titleTemplate,omitempty"`
+	Description   string     `json:"description,omitempty"`
+	Canonical     string     `json:"canonical,omitempty"`
+	Robots        string     `json:"robots,omitempty"`
+	OGTitle       string     `json:"ogTitle,omitempty"`
+	OGDescription string     `json:"ogDescription,omitempty"`
+	OGType        string     `json:"ogType,omitempty"`
+	OGURL         string     `json:"ogUrl,omitempty"`
+	OGImage       string     `json:"ogImage,omitempty"`
+	TwitterCard   string     `json:"twitterCard,omitempty"`
+	Lang          string     `json:"lang,omitempty"`
+	Dir           string     `json:"dir,omitempty"`
+	HTMLClass     string     `json:"htmlClass,omitempty"`
+	Meta          []HeadTag  `json:"meta,omitempty"`
+	Links         []HeadLink `json:"links,omitempty"`
+	JSONLD        any        `json:"jsonLd,omitempty"`
 }
 
 func headPayloads(heads map[string]Head) map[string]headPayload {
 	out := make(map[string]headPayload, len(heads))
 	for id, h := range heads {
-		out[id] = headPayload(h)
+		out[id] = headPayload{
+			Title:         h.Title,
+			TitleTemplate: h.TitleTemplate,
+			Description:   h.Description,
+			Canonical:     h.Canonical,
+			Robots:        h.Robots,
+			OGTitle:       h.OGTitle,
+			OGDescription: h.OGDescription,
+			OGType:        h.OGType,
+			OGURL:         h.OGURL,
+			OGImage:       h.OGImage,
+			TwitterCard:   h.TwitterCard,
+			Lang:          h.Lang,
+			Dir:           h.Dir,
+			HTMLClass:     h.HTMLClass,
+			Meta:          h.Meta,
+			Links:         h.Links,
+			JSONLD:        h.JSONLD,
+		}
 	}
 	return out
 }
@@ -676,6 +746,24 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 		return
 	}
 
+	head := res.head
+	if routeErr != nil && head.Title == "" {
+		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
+	}
+	var jsonLD template.JS
+	if head.JSONLD != nil {
+		jsonLD, err = safeScriptJSON(head.JSONLD)
+		if err != nil {
+			stream.abort()
+			http.Error(w, "failed to serialize head metadata", http.StatusInternalServerError)
+			return
+		}
+	}
+	lang := head.Lang
+	if lang == "" {
+		lang = "en"
+	}
+
 	// Emit modulepreload on 200 OK rather than 103 Early Hints so httptest.ResponseRecorder works cleanly.
 	if status == http.StatusOK && !a.devMode() && a.entryJS != "" {
 		w.Header().Add("Link", fmt.Sprintf("<%s>; rel=modulepreload", a.entryJS))
@@ -683,15 +771,12 @@ func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *def
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 
-	head := res.head
-	if routeErr != nil && head.Title == "" {
-		head.Title = fmt.Sprintf("%d %s", status, http.StatusText(status))
-	}
-
 	nonce := a.requestNonce(r)
 	rc := http.NewResponseController(w)
 	if err := shellTmpl.Execute(w, map[string]any{
 		"Head":      head,
+		"Lang":      lang,
+		"JSONLD":    jsonLD,
 		"EntryJS":   a.entryJS,
 		"CSS":       a.entryCSS,
 		"DevOrigin": a.devServerURL,

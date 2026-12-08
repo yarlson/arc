@@ -497,3 +497,140 @@ func TestWithCSPNonceAddsEscapedNonceToShellAndStreamedScripts(t *testing.T) {
 		}
 	})
 }
+
+func TestRichHeadTitleTemplateHTMLAttrsMetaLinksAndJSONLD(t *testing.T) {
+	app := arc.New(
+		arc.WithEntry("/assets/main.js"),
+		arc.WithCSPNonce(func(r *http.Request) string { return "head-nonce" }),
+	)
+
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{
+			Title:         "Arc Home",
+			TitleTemplate: "%s · Arc",
+			Lang:          "uk",
+			Dir:           "rtl",
+			HTMLClass:     "theme-editorial",
+			Meta: []arc.HeadTag{
+				{Name: "theme-color", Content: "#111111"},
+				{Name: "author", Content: "Arc Team"},
+			},
+			Links: []arc.HeadLink{
+				{Rel: "icon", Href: "/favicon.ico", Type: "image/x-icon"},
+			},
+		}
+	}))
+
+	// Index route sets no Title -> keeps root's own Title without self-applying TitleTemplate.
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root))
+
+	// Child route sets Title + rich SEO/OG/Twitter/Meta/Links/JSONLD.
+	arc.Page(app, "/posts/{slug}", "post", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root), arc.Meta(func(struct{}) arc.Head {
+		return arc.Head{
+			Title:         "100%s Pure Go",
+			Description:   "Post summary",
+			Robots:        "index, follow",
+			Canonical:     "https://example.com/posts/pure-go",
+			OGTitle:       "Pure Go OG",
+			OGDescription: "OG summary",
+			OGType:        "article",
+			OGURL:         "https://example.com/posts/pure-go",
+			OGImage:       "https://example.com/og.png",
+			TwitterCard:   "summary_large_image",
+			Meta: []arc.HeadTag{
+				{Name: "theme-color", Content: "#222222"},
+				{Property: "article:section", Content: "Engineering"},
+			},
+			Links: []arc.HeadLink{
+				{Rel: "alternate", Href: "/rss.xml", Type: "application/rss+xml"},
+				{Rel: "preload", Href: "/fonts/inter.woff2", As: "font", Type: "font/woff2", CrossOrigin: "anonymous"},
+			},
+			JSONLD: map[string]any{
+				"@context": "https://schema.org",
+				"@type":    "Article",
+				"headline": "Safe </script><script>alert(1)</script> \u2028\u2029",
+			},
+		}
+	}))
+
+	// 1. Root index keeps root's own Title (TitleTemplate does NOT apply to declaring route).
+	homeRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(homeRec, httptest.NewRequest("GET", "http://example.com/", nil))
+	homeHTML := homeRec.Body.String()
+	for _, want := range []string{
+		`<html lang="uk" dir="rtl" class="theme-editorial">`,
+		`<title>Arc Home</title>`,
+		`<meta data-arc-head="1" name="theme-color" content="#111111">`,
+		`<link data-arc-head="1" rel="icon" href="/favicon.ico" type="image/x-icon">`,
+	} {
+		if !strings.Contains(homeHTML, want) {
+			t.Errorf("home HTML missing %q:\n%s", want, homeHTML)
+		}
+	}
+	if strings.Contains(homeHTML, "Arc Home · Arc") {
+		t.Errorf("TitleTemplate must not apply to declaring route itself:\n%s", homeHTML)
+	}
+
+	// 2. Child page composes TitleTemplate, merges/deduplicates Meta, appends Links, and escapes JSONLD with nonce.
+	postRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(postRec, httptest.NewRequest("GET", "http://example.com/posts/pure-go", nil))
+	postHTML := postRec.Body.String()
+	for _, want := range []string{
+		`<html lang="uk" dir="rtl" class="theme-editorial">`,
+		`<title>100%s Pure Go · Arc</title>`,
+		`<meta name="robots" content="index, follow">`,
+		`<meta property="og:description" content="OG summary">`,
+		`<meta property="og:type" content="article">`,
+		`<meta property="og:url" content="https://example.com/posts/pure-go">`,
+		`<meta name="twitter:card" content="summary_large_image">`,
+		`<meta data-arc-head="1" name="theme-color" content="#222222">`,
+		`<meta data-arc-head="1" name="author" content="Arc Team">`,
+		`<meta data-arc-head="1" property="article:section" content="Engineering">`,
+		`<link data-arc-head="1" rel="icon" href="/favicon.ico" type="image/x-icon">`,
+		`<link data-arc-head="1" rel="alternate" href="/rss.xml" type="application/rss&#43;xml">`,
+		`<link data-arc-head="1" rel="preload" href="/fonts/inter.woff2" type="font/woff2" as="font" crossorigin="anonymous">`,
+		`<script data-arc-head="1" nonce="head-nonce" type="application/ld+json">{`,
+		`\u003c/script\u003e`,
+		`\u2028\u2029`,
+	} {
+		if !strings.Contains(postHTML, want) {
+			t.Errorf("post HTML missing %q:\n%s", want, postHTML)
+		}
+	}
+	if strings.Contains(postHTML, `content="#111111"`) {
+		t.Errorf("child Meta tag should override parent tag with same name:\n%s", postHTML)
+	}
+	if strings.Contains(postHTML, `</script><script>alert(1)`) {
+		t.Errorf("unescaped </script> in JSON-LD:\n%s", postHTML)
+	}
+
+	// 3. NDJSON payload carries extended head fields per route (including titleTemplate).
+	ndReq := httptest.NewRequest("GET", "http://example.com/posts/pure-go", nil)
+	ndReq.Header.Set("Accept", "application/x-ndjson")
+	ndRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(ndRec, ndReq)
+	ndBody := ndRec.Body.String()
+	for _, want := range []string{
+		`"title":"100%s Pure Go · Arc"`,
+		`"titleTemplate":"%s · Arc"`,
+		`"robots":"index, follow"`,
+		`"ogDescription":"OG summary"`,
+		`"ogType":"article"`,
+		`"ogUrl":"https://example.com/posts/pure-go"`,
+		`"twitterCard":"summary_large_image"`,
+		`"lang":"uk"`,
+		`"dir":"rtl"`,
+		`"htmlClass":"theme-editorial"`,
+		`"jsonLd":{`,
+	} {
+		if !strings.Contains(ndBody, want) {
+			t.Errorf("NDJSON payload missing %q:\n%s", want, ndBody)
+		}
+	}
+}
