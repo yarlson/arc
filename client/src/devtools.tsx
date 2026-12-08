@@ -33,7 +33,6 @@ interface ManifestAction {
 interface Manifest {
   routes: ManifestRoute[];
   actions: ManifestAction[];
-  queries?: ManifestAction[];
 }
 
 type Tab = "routes" | "network" | "actions" | "head";

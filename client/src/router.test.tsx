@@ -2951,7 +2951,6 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
   test("useQuery fetches typed GET query, encodes sorted params, aborts stale fetches, and respects enabled/staleTime/refetch", async () => {
     const requests: string[] = [];
     const aborts: string[] = [];
-    const gates: Record<string, (res: Response) => void> = {};
 
     function SearchPage() {
       const [q, setQ] = useState("a");
@@ -2969,6 +2968,7 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
           <span data-testid="error">{res.error ?? "none"}</span>
           <button data-testid="set-b" onClick={() => setQ("b")}>B</button>
           <button data-testid="set-a" onClick={() => setQ("a")}>A</button>
+          <button data-testid="set-c" onClick={() => setQ("c")}>C</button>
           <button data-testid="disable" onClick={() => setEnabled(false)}>Disable</button>
           <button data-testid="refetch" onClick={() => void res.refetch()}>Refetch</button>
         </div>
@@ -2985,8 +2985,7 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
         });
       }
       if (requests.filter((u) => u === url).length === 1) {
-        return new Promise<Response>((resolve, reject) => {
-          gates[url] = resolve;
+        return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () =>
             reject(Object.assign(new Error("aborted"), { name: "AbortError" }))
           );
@@ -3031,6 +3030,14 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
     await app.click("refetch");
     await flush();
     expect(requests.length).toBe(beforeHit + 1);
+
+    // Disabling the query prevents fetches even when input changes.
+    const beforeDisable = requests.length;
+    await app.click("disable");
+    await app.click("set-c");
+    await flush();
+    expect(requests.length).toBe(beforeDisable);
+    expect(app.text("fetching")).toBe("false");
 
     await app.unmount();
   });
@@ -3143,7 +3150,6 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
           <Link data-testid="go-a" to="/a">A</Link>
           <Link data-testid="go-b" to="/b">B</Link>
           <button data-testid="logout" onClick={() => void logout.submit({}, { revalidate: false })}>Logout</button>
-          <button data-testid="refetch-me" onClick={() => void q.refetch()}>RefetchMe</button>
           <Outlet />
         </div>
       );
@@ -3238,6 +3244,8 @@ describe("slice 3 data layer: useQuery, useFetcher, scoped revalidation, SWR cac
       // 5. Logout returns X-Arc-Clear-Cache: 1 -> purges route SWR cache AND query cache!
       await app.click("logout");
       await flush();
+      expect(queryFetches).toBe(2);
+      expect(app.text("who")).toBe("user-2");
       await app.click("go-a");
       await flush();
       // /a was purged so it had to re-fetch "a-fresh" instead of returning cached "a0"!
@@ -3459,6 +3467,7 @@ describe("slice 3 router ergonomics", () => {
           <span data-testid="blocked">{blocker.state}:{blocker.nextUrl ?? "none"}</span>
           <span data-testid="delayed">{String(nav.delayedPending)}</span>
           <button data-testid="edit-draft" onClick={() => setDraft("edited")}>Edit</button>
+          <button data-testid="edit-draft-b" onClick={() => setDraft("changed-on-b")}>EditB</button>
           <button data-testid="clean" onClick={() => setDirty(false)}>Clean</button>
           <button data-testid="proceed" onClick={() => blocker.proceed()}>Proceed</button>
           <button data-testid="reset" onClick={() => blocker.reset()}>Reset</button>
@@ -3512,6 +3521,8 @@ describe("slice 3 router ergonomics", () => {
     expect(app.text("url")).toBe("/b");
 
     // 3. Modify draft on /b, then popstate back to initial /a entry -> useSnapshot restores "edited"!
+    await app.click("edit-draft-b");
+    expect(app.text("draft")).toBe("changed-on-b");
     await app.click("clean");
     await act(async () => {
       // Simulate navigating back to initial history entry ("initial" key).
@@ -3803,6 +3814,7 @@ describe("slice 3 review regressions", () => {
     let releaseStaleQuery!: () => void;
     let releaseSWR!: () => void;
     let pageCalls = 0;
+    let pageCCalls = 0;
 
     function Page() {
       const data = useLoaderData<{ v: string }>("page");
@@ -3817,6 +3829,7 @@ describe("slice 3 review regressions", () => {
           <span data-testid="self">{selfClear.data ?? "empty"}</span>
           <Link data-testid="go-b" to="/b">B</Link>
           <Link data-testid="go-a" to="/a">A</Link>
+          <Link data-testid="go-c" to="/c">C</Link>
           <button data-testid="logout" onClick={() => void actLogout.submit({}, { revalidate: false })}>Logout</button>
           <button data-testid="save" onClick={() => void actSave.submit({})}>Save</button>
         </div>
@@ -3861,6 +3874,16 @@ describe("slice 3 review regressions", () => {
         }
         await new Promise<void>((r) => (releaseSWR = r));
         return ndjson({ kind: "init", url: "/b", chain: ["page"], matches: [{ id: "page", data: { v: "stale-swr" } }] });
+      }
+      if (url === "/c") {
+        pageCCalls++;
+        if (pageCCalls === 1) {
+          return ndjson({ kind: "init", url: "/c", chain: ["page"], matches: [{ id: "page", data: { v: "c-v1" } }] });
+        }
+        if (pageCCalls === 2) {
+          return new Response("upstream error", { status: 500 });
+        }
+        return ndjson({ kind: "init", url: "/c", chain: ["page"], matches: [{ id: "page", data: { v: "c-v3" } }] });
       }
       return ndjson({ kind: "init", url: "/a", chain: ["page"], matches: [{ id: "page", data: { v: "a-v1" } }] });
     }) as typeof fetch;
@@ -3909,6 +3932,26 @@ describe("slice 3 review regressions", () => {
     releaseSWR();
     await flush();
     expect(app.text("loader")).toBe("saved-by-action");
+
+    // SWR error eviction test: visit /c (cached c-v1), leave, wait past staleTime, revisit /c
+    // where background SWR returns 500 -> stale cache entry MUST be evicted so next visit fetches c-v3!
+    await app.click("go-c");
+    await flush();
+    expect(app.text("loader")).toBe("c-v1");
+    await app.click("go-a");
+    await flush();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    await app.click("go-c");
+    await flush();
+    expect(pageCCalls).toBe(2);
+    await app.click("go-a");
+    await flush();
+    await app.click("go-c");
+    await flush();
+    expect(pageCCalls).toBe(3);
+    expect(app.text("loader")).toBe("c-v3");
 
     await app.unmount();
   });
