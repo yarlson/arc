@@ -2,6 +2,8 @@ package arc
 
 import (
 	"bytes"
+	"encoding"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -13,8 +15,11 @@ import (
 )
 
 var (
-	timeReflectType   = reflect.TypeFor[time.Time]()
-	deferReflectIface = reflect.TypeFor[deferMarker]()
+	timeReflectType    = reflect.TypeFor[time.Time]()
+	rawMsgReflectType  = reflect.TypeFor[json.RawMessage]()
+	deferReflectIface  = reflect.TypeFor[deferMarker]()
+	jsonMarshalerIface = reflect.TypeFor[json.Marshaler]()
+	textMarshalerIface = reflect.TypeFor[encoding.TextMarshaler]()
 )
 
 type tsEmitter struct {
@@ -56,9 +61,15 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 	if t == timeReflectType {
 		return "string"
 	}
+	if t == rawMsgReflectType {
+		return "unknown"
+	}
 	if t.Implements(deferReflectIface) {
 		zero := reflect.New(t).Elem().Interface().(deferMarker)
 		return "Promise<" + e.tsType(zero.deferValueType()) + ">"
+	}
+	if implementsTextMarshaler(t) {
+		return "string"
 	}
 
 	switch t.Kind() {
@@ -95,7 +106,7 @@ func (e *tsEmitter) tsType(t reflect.Type) string {
 			if existing, ok := e.named[t]; ok {
 				return existing
 			}
-			name := e.allocateName(t.Name())
+			name := e.allocateName(sanitizeTSName(t.Name()))
 			// Register name before walking fields so recursive structs terminate cleanly.
 			e.named[t] = name
 			e.defs[t] = e.structBody(t)
@@ -117,6 +128,81 @@ func (e *tsEmitter) allocateName(base string) string {
 	}
 	e.taken[name] = true
 	return name
+}
+
+func implementsTextMarshaler(t reflect.Type) bool {
+	if t.Kind() == reflect.Interface {
+		return false
+	}
+	ptr := reflect.PointerTo(t)
+	// encoding/json prefers json.Marshaler over encoding.TextMarshaler.
+	if t.Implements(jsonMarshalerIface) || ptr.Implements(jsonMarshalerIface) {
+		return false
+	}
+	return t.Implements(textMarshalerIface) || ptr.Implements(textMarshalerIface)
+}
+
+// sanitizeTSName turns Go reflect type names (including instantiated generics
+// like "Page[github.com/org/pkg.Task]") into valid TypeScript identifiers.
+func sanitizeTSName(raw string) string {
+	if isTSIdent(raw) {
+		return raw
+	}
+	var parts []string
+	flush := func(tok string) {
+		if idx := strings.LastIndexByte(tok, '.'); idx >= 0 {
+			tok = tok[idx+1:]
+		}
+		var cleaned strings.Builder
+		for i := range len(tok) {
+			c := tok[i]
+			if isTSIdentChar(c) {
+				cleaned.WriteByte(c)
+			}
+		}
+		if cleaned.Len() > 0 {
+			parts = append(parts, cleaned.String())
+		}
+	}
+	start := -1
+	for i := range len(raw) {
+		c := raw[i]
+		if isTSIdentChar(c) || c == '.' || c == '/' || c == '-' {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			flush(raw[start:i])
+			start = -1
+		}
+	}
+	if start >= 0 {
+		flush(raw[start:])
+	}
+	name := strings.Join(parts, "_")
+	if name == "" {
+		return "Type"
+	}
+	if name[0] >= '0' && name[0] <= '9' {
+		return "_" + name
+	}
+	return name
+}
+
+func isTSIdent(s string) bool {
+	if s == "" || (s[0] >= '0' && s[0] <= '9') {
+		return false
+	}
+	for i := range len(s) {
+		if !isTSIdentChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTSIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
 }
 
 func (e *tsEmitter) structBody(t reflect.Type) string {
@@ -142,7 +228,7 @@ func (e *tsEmitter) writeStructFields(b *strings.Builder, t reflect.Type) {
 			if ft.Kind() == reflect.Pointer {
 				ft = ft.Elem()
 			}
-			if ft.Kind() == reflect.Struct && ft != timeReflectType {
+			if ft.Kind() == reflect.Struct && ft != timeReflectType && !implementsTextMarshaler(ft) {
 				e.writeStructFields(b, ft)
 				continue
 			}
@@ -169,20 +255,10 @@ func (e *tsEmitter) writeStructFields(b *strings.Builder, t reflect.Type) {
 }
 
 func formatTSPropName(name string) string {
-	for i, r := range name {
-		isAlpha := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '$'
-		isDigit := r >= '0' && r <= '9'
-		if i == 0 && !isAlpha {
-			return fmt.Sprintf("%q", name)
-		}
-		if i > 0 && !isAlpha && !isDigit {
-			return fmt.Sprintf("%q", name)
-		}
+	if isTSIdent(name) {
+		return name
 	}
-	if name == "" {
-		return `""`
-	}
-	return name
+	return fmt.Sprintf("%q", name)
 }
 
 // WriteTypes emits TypeScript definitions for all registered routes and actions.
