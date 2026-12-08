@@ -331,3 +331,37 @@ func TestWriteTypesMapsRawMessageAndTextMarshalers(t *testing.T) {
 		t.Errorf("Go struct Record shadowed built-in TS Record:\n%s", got)
 	}
 }
+
+func TestWriteTypesEmitsArcQueriesAndReservesName(t *testing.T) {
+	type ArcQueries struct {
+		Count int `json:"count"`
+	}
+	type searchIn struct {
+		Q string `json:"q"`
+	}
+	type searchOut struct {
+		Items []string `json:"items"`
+	}
+	app := arc.New()
+	arc.Page(app, "/", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (ArcQueries, error) {
+		return ArcQueries{}, nil
+	})
+	arc.Query(app, "items.search", func(ctx context.Context, w *arc.Responder, r *http.Request, in searchIn) (searchOut, error) {
+		return searchOut{}, nil
+	})
+
+	var buf bytes.Buffer
+	if err := app.WriteTypes(&buf); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	for _, want := range []string{
+		"export interface ArcQueries2 {",
+		"export interface ArcQueries {",
+		`"items.search": { input: searchIn; output: searchOut };`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in generated types:\n%s", want, got)
+		}
+	}
+}

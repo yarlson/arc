@@ -26,8 +26,11 @@ type App struct {
 	notFoundRoute    *Route
 	actions          []registeredAction
 	actionsByName    map[string]registeredAction
+	queries          []registeredQuery
+	queriesByName    map[string]registeredQuery
 	middleware       []func(http.Handler) http.Handler
 	actionMiddleware []func(http.Handler) http.Handler
+	queryMiddleware  []func(http.Handler) http.Handler
 	cspNonce         func(*http.Request) string
 	entryJS          string
 	entryCSS         []string
@@ -131,6 +134,7 @@ func New(opts ...Option) *App {
 		pageMux:         http.NewServeMux(),
 		routesByID:      make(map[string]*Route),
 		actionsByName:   make(map[string]registeredAction),
+		queriesByName:   make(map[string]registeredQuery),
 		entryJS:         "/assets/entry.js",
 		devEntry:        "src/main.tsx",
 		maxActionBytes:  defaultMaxActionBytes,
@@ -140,6 +144,7 @@ func New(opts ...Option) *App {
 		after:           newAfterTracker(),
 	}
 	a.mux.HandleFunc("POST /_arc/action/{name}", a.handleAction)
+	a.mux.HandleFunc("GET /_arc/query/{name}", a.handleQuery)
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -513,18 +518,35 @@ func parseLoadedHeader(raw string) map[string]loadedEntry {
 	return loaded
 }
 
+func parseOnlyHeader(raw string) map[string]bool {
+	var only map[string]bool
+	for token := range strings.SplitSeq(raw, ",") {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			continue
+		}
+		if only == nil {
+			only = make(map[string]bool)
+		}
+		only[token] = true
+	}
+	return only
+}
+
 func (a *App) servePageWithStatus(w http.ResponseWriter, r *http.Request, leaf *Route, status int) {
 	start := time.Now()
 	isNDJSON := wantsNDJSON(r)
 	var loaded map[string]loadedEntry
+	var only map[string]bool
 	if isNDJSON {
 		loaded = parseLoadedHeader(r.Header.Get("X-Arc-Loaded"))
+		only = parseOnlyHeader(r.Header.Get("X-Arc-Only"))
 	}
 
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := a.runChain(sctx, r, leaf, loaded, stream)
+	res, err := a.runChain(sctx, r, leaf, loaded, only, stream)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {
@@ -571,7 +593,8 @@ func (a *App) serveRevalidatedPage(w http.ResponseWriter, r *http.Request, leaf 
 	stream, sctx := a.newDeferStream(r)
 	defer stream.cancel()
 
-	res, err := a.runChain(sctx, r, leaf, nil, stream)
+	only := parseOnlyHeader(r.Header.Get("X-Arc-Only"))
+	res, err := a.runChain(sctx, r, leaf, nil, only, stream)
 	if err != nil {
 		var redir *RedirectError
 		if errors.As(err, &redir) {
@@ -753,11 +776,29 @@ func streamNDJSONDefers(ctx context.Context, w http.ResponseWriter, rc *http.Res
 	}
 }
 
+func (a *App) pagePatterns() map[string]string {
+	var patterns map[string]string
+	for _, rt := range a.routes {
+		if rt.IsLayout || rt.Pattern == "" {
+			continue
+		}
+		if patterns == nil {
+			patterns = make(map[string]string)
+		}
+		patterns[rt.ID] = rt.Pattern
+	}
+	return patterns
+}
+
 func (a *App) writeHTMLRoute(w http.ResponseWriter, r *http.Request, stream *deferStream, res chainResult, status int, routeErr any) {
 	if status == 0 {
 		status = http.StatusOK
 	}
-	initJSON, err := safeScriptJSON(a.initPayload(r, res, false, routeErr))
+	payload := a.initPayload(r, res, false, routeErr)
+	if patterns := a.pagePatterns(); len(patterns) > 0 {
+		payload["patterns"] = patterns
+	}
+	initJSON, err := safeScriptJSON(payload)
 	if err != nil {
 		stream.abort()
 		http.Error(w, "failed to serialize loader state", http.StatusInternalServerError)

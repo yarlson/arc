@@ -703,3 +703,34 @@ func TestHeadJSONLDTypedNilAndRawMessageSafety(t *testing.T) {
 		t.Fatalf("json.RawMessage not safely escaped:\n%s", xssRec.Body.String())
 	}
 }
+
+func TestInitialHTMLPayloadIncludesPagePatternsAndNDJSONOmitsThem(t *testing.T) {
+	app := arc.New()
+	root := arc.Layout(app, "/", "root", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	arc.Page(app, "/{$}", "home", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root))
+	arc.Page(app, "/projects/{id}/tasks", "tasks", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root))
+	arc.NotFoundPage(app, "notFound", func(ctx context.Context, w *arc.Responder, r *http.Request) (struct{}, error) {
+		return struct{}{}, nil
+	}, arc.Parent(root))
+
+	htmlRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(htmlRec, httptest.NewRequest("GET", "http://example.com/", nil))
+	html := htmlRec.Body.String()
+	if !strings.Contains(html, `"patterns":{"home":"/{$}","tasks":"/projects/{id}/tasks"}`) {
+		t.Fatalf("expected page patterns in HTML __ARC_INIT__:\n%s", html)
+	}
+
+	ndReq := httptest.NewRequest("GET", "http://example.com/", nil)
+	ndReq.Header.Set("Accept", "application/x-ndjson")
+	ndRec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(ndRec, ndReq)
+	if strings.Contains(ndRec.Body.String(), `"patterns"`) {
+		t.Fatalf("NDJSON init frame must omit patterns:\n%s", ndRec.Body.String())
+	}
+}

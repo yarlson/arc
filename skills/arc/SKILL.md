@@ -24,7 +24,7 @@ go tool arc doctor   # check toolchain, frontend install, dist/, generated types
 go tool arc build    # typegen, vite build, tsc, CGO_ENABLED=0 go build -o bin/<name>
 ```
 
-`arc dev` requires `main.go` to accept `-addr`, `-dev`, and `-typegen`; `log.Fatal(app.Run(":8080"))` provides all three. In dev mode the browser shows an error overlay for Go build errors and loader, action, and `Defer[T]` failures, and an **arc** dev tools panel that `arcVite` loads only in `vite dev`. Production responses and bundles never include them.
+`arc dev` requires `main.go` to accept `-addr`, `-dev`, and `-typegen`; `log.Fatal(app.Run(":8080"))` provides all three. In dev mode the browser shows an error overlay for Go build errors and loader, action, query, and `Defer[T]` failures, and an **arc** dev tools panel that `arcVite` loads only in `vite dev`. Production responses and bundles never include them.
 
 ## Go Backend Pattern
 
@@ -59,13 +59,14 @@ func main() {
 ```
 
 * **Streaming slow fields:** Put `arc.Defer[T]` on your loader struct and populate it with `arc.Async(ctx, func(ctx context.Context) (T, error) { ... })`. Typegen emits `Promise<T>`.
-* **Headers, cookies, and caching:** Loaders have signature `func(ctx context.Context, w *arc.Responder, r *http.Request) (T, error)` and actions have `func(ctx context.Context, w *arc.Responder, r *http.Request, in In) (Out, error)`. Call `w.SetHeader`, `w.AddHeader`, `w.SetCookie`, and `w.SetCacheControl` (or static `arc.Cache(...)`). Policies merge from root to leaf, `Set-Cookie` forces `private`, and `Vary: Accept, X-Arc-Loaded` is added automatically. Action cookies propagate into same-round-trip revalidation.
+* **Headers, cookies, and caching:** Loaders have signature `func(ctx context.Context, w *arc.Responder, r *http.Request) (T, error)` and actions have `func(ctx context.Context, w *arc.Responder, r *http.Request, in In) (Out, error)`. Call `w.SetHeader`, `w.AddHeader`, `w.SetCookie`, `w.SetCacheControl` (or static `arc.Cache(...)`), and `w.ClearClientCache()`. Policies merge from root to leaf, `Set-Cookie` forces `private`, and `Vary: Accept, X-Arc-Loaded, X-Arc-Only` is added automatically. Action cookies propagate into same-round-trip revalidation.
 * **Status errors & 404s:** Return `arc.NotFound("...")`, `arc.Unauthorized("...")`, `arc.Forbidden("...")`, or `arc.Error(status, msg)` from loaders to render route error boundaries while keeping parent layouts mounted. Register an unmatched-route catch-all with `arc.NotFoundPage(app, "notFound", ...)` (and register home as `"/{$}"`).
 * **Middleware, CSRF, & CSP nonces:** Attach app-wide middleware with `arc.WithMiddleware(...)` (runs inside `CrossOriginProtection` on all requests), allow trusted cross-origin callers with `arc.WithTrustedOrigins(...)`, attach CSP nonces to every rendered `<script>` with `arc.WithCSPNonce(fn)`, and attach route/action middleware with `arc.Use(...)`, `arc.WithActionMiddleware(...)`, and `arc.ActionUse(...)`.
 * **Rich `<head>` & `public/` files:** `arc.Head` supports `TitleTemplate`, `Robots`, `OGDescription`, `OGType`, `OGURL`, `TwitterCard`, `Lang`, `Dir`, `HTMLClass`, `Meta`, `Links`, and `JSONLD`. `arc.WithAssets` serves embedded Vite `public/` root files with `ETag` and `must-revalidate` whenever no explicit route matches.
 * **Graceful shutdown & post-response tasks:** `app.Run` (on `SIGINT`/`SIGTERM`) and `app.RunContext` (on context cancellation) drain active HTTP requests and `arc.After(ctx, fn)` tasks within `arc.WithShutdownTimeout` (default `10s`); call `app.Wait(ctx)` in tests or custom servers.
-* **Typed actions, uploads & field errors:** Return `arc.ActionError("message")` or `arc.ActionFieldErrors("message", fields)` for `422` validation errors. Use `*multipart.FileHeader` / `[]*multipart.FileHeader` in action inputs for multipart uploads (`File | null` / `File[]` in typegen). Return normal Go errors for `500` internal failures (sanitized automatically).
-* **Observability & testing:** Wire tracing/metrics via `arc.WithHooks(arc.Hooks{OnLoader, OnAction, OnDefer})` and unit-test loaders/NDJSON streams with `github.com/yarlson/arc/arctest`.
+* **Typed actions, queries, uploads & field errors:** Return `arc.ActionError("message")` or `arc.ActionFieldErrors("message", fields)` for `422` validation errors. Use `*multipart.FileHeader` / `[]*multipart.FileHeader` in action inputs for multipart uploads (`File | null` / `File[]` in typegen). Register cacheable read-only GET queries with `arc.Query[In, Out]` (`GET /_arc/query/{name}`, `arc.QueryCache`, `arc.QueryUse`, `arc.WithQueryMiddleware`, typed via `ArcQueries` and `useQuery`). Return normal Go errors for `500` internal failures (sanitized automatically).
+* **Caching, scoped reloads & router ergonomics:** Call `w.ClearClientCache()` on login/logout to purge client SWR route caches (`<ArcProvider staleTime gcTime>`), prefetches, query caches, and snapshots. Use `useFetcher()` and `revalidate({ only })` / `{ revalidate: false | [...] }` for scoped reloads. Use structured `<Link route params search />`, `<NavLink>`, `useHref()`, `useSearchParams()`, `useNavigation()` (`pathname`/`search`/`hash`/`chain`/`delayedPending`), `<Link viewTransition>`, shallow routing (`{ shallow: true }`), `useSnapshot()`, `useBlocker()`, `<WhenVisible>`, and `usePoll()`.
+* **Observability & testing:** Wire tracing/metrics via `arc.WithHooks(arc.Hooks{OnLoader, OnAction, OnQuery, OnDefer})` and unit-test loaders/NDJSON streams with `github.com/yarlson/arc/arctest`.
 * **Redirects:** Return `arc.Redirect("/relative-path", http.StatusFound)` from loaders or `http.StatusSeeOther` from actions. External URLs are rejected.
 * **Typegen flag:** `app.Run` supports `-typegen <path>`. Without `Run`, call `app.WriteTypesFile(path)` for that flag yourself.
 
@@ -94,10 +95,10 @@ export default defineConfig({
 import { Suspense, use } from "react";
 import { createRoot } from "react-dom/client";
 import { ArcProvider, Form, Link, Outlet, createTypedHooks, defineRoutes } from "@yarlson/arc";
-import type { ArcActions, ArcParams, ArcPath, ArcRoutes, Stats } from "./arc.gen";
+import type { ArcActions, ArcParams, ArcPath, ArcQueries, ArcRoutes, Stats } from "./arc.gen";
 
-const { useLoaderData, useAction, useParams, Link, Form } =
-  createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath>();
+const { useLoaderData, useAction, useQuery, useParams, useHref, Link, NavLink, Form } =
+  createTypedHooks<ArcRoutes, ArcActions, ArcParams, ArcPath, ArcQueries>();
 
 function StatsView({ promise }: { promise: Promise<Stats> }) {
   const stats = use(promise);

@@ -60,7 +60,8 @@ You can also set a static route cache policy with `arc.Cache(arc.CacheControl{..
 - Any `NoStore` wins for the whole response.
 - Any `Private` or `Set-Cookie` downgrades the response to `private` and omits `s-maxage`.
 - Numeric lifetimes (`MaxAge`, `SMaxAge`, `StaleWhileRevalidate`) take the minimum across routes.
-- Whenever `Cache-Control` is emitted (and is not `no-store`), `arc` appends `Accept` and `X-Arc-Loaded` to `Vary` so caches never confuse HTML, NDJSON, or partial payloads.
+- Whenever `Cache-Control` is emitted (and is not `no-store`), `arc` appends `Accept`, `X-Arc-Loaded`, and `X-Arc-Only` to `Vary` so caches never confuse HTML, NDJSON, or partial payloads.
+- Call `w.ClearClientCache()` from any loader or action (for example on logout or tenant switching) to emit `X-Arc-Clear-Cache: 1` and purge all client route caches, prefetches, query caches, and history snapshots.
 - Framing headers (`Content-Type`, `Content-Length`, `Transfer-Encoding`) are protected from user writes, and `500` responses never emit loader cache headers.
 
 ## Status Errors, Error Boundaries, and 404 Catch-All
@@ -131,7 +132,25 @@ Return `arc.Redirect(path, status)` from any loader. `arc` validates that the ta
 - On initial HTML `GET`: sends a standard HTTP redirect (`302`/`303`).
 - On soft navigation (`Accept: application/x-ndjson`): sends `{"kind":"redirect","location":"/login"}` and navigates cleanly on the client.
 
-## Selective Soft Navigation and Prefetching
+## Typed Read-Only Queries (`arc.Query`)
+
+Register cacheable, read-only `GET` RPC endpoints at `GET /_arc/query/{name}` for typeahead search, combobox options, and drilldowns without triggering route revalidation:
+
+```go
+type SearchInput struct {
+    Q     string   `json:"q"`
+    Limit int      `json:"limit"`
+    Tags  []string `json:"tags"`
+}
+
+arc.Query(app, "users.search", func(ctx context.Context, w *arc.Responder, r *http.Request, in SearchInput) ([]User, error) {
+    return db.SearchUsers(ctx, in.Q, in.Limit, in.Tags)
+}, arc.QueryCache(arc.CacheControl{Public: true, MaxAge: 30 * time.Second}))
+```
+
+Query inputs decode from URL query parameters using the same typed rules as form decoding (`string`, numbers, `bool`, slices, pointers, `encoding.TextUnmarshaler`). Attach middleware with `arc.WithQueryMiddleware(...)` or `arc.QueryUse(...)`. `WriteTypes` emits `ArcQueries` for end-to-end typing with `useQuery("users.search", { q, limit }, { staleTime, enabled })`.
+
+## Selective Soft Navigation, Caching, and Prefetching
 
 For every layout in a route chain, Go computes a deterministic instance key from its path wildcards (for example `project:id=42`) and includes `layoutKeys` in the initial payload. When the user clicks `<Link to="/projects/42/settings">`, the client sends:
 
@@ -146,19 +165,30 @@ Enable link prefetching with `<Link prefetch="intent" | "render">` (default `"no
 - `prefetch="render"` prefetches via `IntersectionObserver` when the link enters the viewport (skipped when `navigator.connection.saveData` is enabled).
 - Prefetch requests send `X-Arc-Prefetch: 1`, deduplicate in-flight streams when clicked, respect a bounded LRU cache (16 entries, 30 s TTL), and clear automatically on actions, `revalidate()`, and `arc dev` reloads.
 
-## Reading Route Data on the Client
+Opt into client-side SWR route caching on `<ArcProvider staleTime={5000} gcTime={300000}>` (disabled by default with `staleTime={0}`): fresh hits navigate immediately with zero network requests, and stale hits within `gcTime` render immediately while revalidating in the background. Any response carrying `X-Arc-Clear-Cache: 1` (`w.ClearClientCache()`) purges the route SWR cache, prefetch cache, query cache, and history snapshots.
+
+## Reading Route Data and Router Ergonomics on the Client
 
 ```tsx
 const data = useLoaderData();                // data of the route that renders this component
 const root = useLoaderData("root");          // data of any route in the active chain
 const params = useParams();                  // { id: "42" } for /projects/{id}/tasks
-const { navigating, pendingUrl, error, navigate, revalidate } = useNavigation();
+const [searchParams, setSearchParams] = useSearchParams();
+const href = useHref();                      // href("tasks", { params: { id: "42" }, search: { tab: "open" } })
+const {
+  url, pathname, search, hash, chain,
+  navigating, delayedPending, pendingUrl, error,
+  navigate, revalidate,
+} = useNavigation();
 const prefetch = usePrefetch();
 ```
 
 - `useLoaderData(routeID)` and `useParams(routeID)` throw if `routeID` is not in the active chain.
-- `pendingUrl` holds the target URL while a soft navigation is in flight, so navbars can highlight the destination link immediately.
-- `revalidate()` reloads every loader for the current URL, including layouts, and keeps component state.
+- **Structured typed links & `<NavLink>`:** Pass either `to="/projects/42/tasks"` or structured `route`, `params`, `search`, and `hash` props to `<Link>` and `<NavLink>` (backed by `ArcParams` and initial route patterns; see `useHref` above). `<NavLink end>` computes segment-boundary `isActive` / `isPending` state and sets `aria-current="page"`.
+- **Scroll restoration & view transitions:** Push navigations scroll to top (disable with `scroll={false}`), `popstate` restores saved scroll coordinates, and `<Link viewTransition>` / `navigate(url, { viewTransition: true })` wraps commits in `document.startViewTransition` when supported.
+- **Anti-flicker pending UI:** `delayedPending` waits `pendingMs` (default `150 ms`) before turning true and stays true for at least `pendingMinMs` (default `300 ms`), configurable on `<ArcProvider>`.
+- **Shallow routing, snapshots, & blockers:** Call `navigate(url, { shallow: true })` or `setSearchParams(next, { shallow: true })` to update the URL without re-running Go loaders; preserve ephemeral UI state across Back/Forward with `useSnapshot(key, value, restore)`; guard unsaved forms with `useBlocker(isDirty)`.
+- **Scoped reloads, viewport loading, & polling:** Call `revalidate({ only: ["tasks"] })` to reload specific route IDs while still running full-chain route middleware; defer below-the-fold route loads with `<WhenVisible only="comments" fallback={...}>`; poll safely without overlap or background tab traffic with `usePoll(intervalMs, { only, pauseInBackground: true })`.
 - `error` is set when a soft navigation or revalidation fails, for example with HTTP 404 or 500, and is cleared by the next successful one.
 - A route ID that Go returns but `defineRoutes` does not contain throws an error that names the route.
 - Soft navigation updates `<title>` (including inherited `TitleTemplate`), `<html>` attributes (`Lang`, `Dir`, `HTMLClass`), standard SEO/OpenGraph/Twitter tags, and arc-managed `Meta`, `Links`, and `JSONLD` elements without disturbing non-arc tags. Fields from layouts that the navigation did not reload stay in effect.

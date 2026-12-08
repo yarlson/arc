@@ -81,14 +81,14 @@ All commands accept `-pkg`, `-web`, and `-typegen-out`.
 `arc.WithDevServer(origin, entry)` or `Run` with `-dev` turns on dev mode. Production servers never set it. In dev mode, `arc`:
 
 - Installs the React Refresh preamble for `@vitejs/plugin-react`, so Fast Refresh works on pages that Go renders.
-- Sends the real message, route ID, registration `file:line`, panic location, stack trace, and the five source lines around the failing line for loader, `Defer[T]`, and action failures. In production, clients get only `loader error`, `deferred load failed`, or `action failed`.
+- Sends the real message, route ID, registration `file:line`, panic location, stack trace, and the five source lines around the failing line for loader, `Defer[T]`, action, and query failures. In production, clients get only `loader error`, `deferred load failed`, `action failed`, or `query failed`.
 - Adds loader timings to every route payload.
-- Serves the route and action manifest at `GET /_arc/dev/manifest`, with a JSON example of each action's input. Production returns 404.
+- Serves the route, action, and query manifest at `GET /_arc/dev/manifest`, with a JSON example of each action and query input. Production returns 404.
 - Logs one line per page request with loader timings.
 
 ## Server logs
 
-Every app, in dev and production, logs loader errors and panics, `Defer[T]` failures, and action failures with the request path (without the query string), the route or action, the registration `file:line` of the route, action, or `arc.Async` call, and for panics the panic location and stack trace. The default logger is `slog.Default()`. Pass your own with `arc.WithLogger(logger)`.
+Every app, in dev and production, logs loader errors and panics, `Defer[T]` failures, action failures, and query failures with the request path (without the query string), the route, action, or query name, the registration `file:line` of the route, action, query, or `arc.Async` call, and for panics the panic location and stack trace. The default logger is `slog.Default()`. Pass your own with `arc.WithLogger(logger)`.
 
 An action that panics now returns HTTP 500 like an action that returns an error, instead of closing the connection.
 
@@ -107,7 +107,7 @@ The dev tools are active only while the Go server runs in dev mode.
 `ArcProvider` shows an overlay for:
 
 - Go build errors from `arc dev`
-- unexpected 5xx loader, action, and `Defer[T]` failures, with the panic location, the source lines around it, the stack trace, and editor links (explicit 4xx `arc.NotFound`/`arc.Unauthorized`/`arc.Forbidden`/`arc.Error` responses render inside your route error boundary instead of opening the crash overlay)
+- unexpected 5xx loader, action, query, and `Defer[T]` failures, with the panic location, the source lines around it, the stack trace, and editor links (explicit 4xx `arc.NotFound`/`arc.Unauthorized`/`arc.Forbidden`/`arc.Error` responses render inside your route error boundary instead of opening the crash overlay)
 - render errors in your route components, including a route ID that is missing from `defineRoutes`
 
 Press `Esc` or click outside to close it. The next successful navigation or rebuild clears it.
@@ -121,7 +121,7 @@ An **arc** button appears in the bottom-left corner. It opens a panel with four 
 | Tab | Shows |
 | :--- | :--- |
 | routes | the route tree from Go with the active chain, each route's Go type, loader time, path params, and loader data, plus a button that reloads all loaders |
-| network | each page load, soft navigation, prefetch, revalidation, and action, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
+| network | each page load, soft navigation, prefetch, revalidation, action, and query, with loader times and when each `Defer[T]` value arrived. Controls delay every `Defer[T]` value (+500 ms, +2 s, +5 s) or reject it, so you can see your `<Suspense>` fallbacks and error boundaries. |
 | actions | a log of action calls with input and output, and a form that sends JSON to any registered action, prefilled with the input type's zero value |
 | head | the resolved title (with `TitleTemplate`), SEO, Open Graph, Twitter, `<html>` attributes, custom tags, a share-card preview, and warnings such as a relative `ogImage` |
 

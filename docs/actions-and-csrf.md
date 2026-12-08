@@ -31,9 +31,15 @@ arc.Action(app, "tasks.create", func(ctx context.Context, w *arc.Responder, r *h
 - **Explicit error separation:** Return `arc.ActionError("message")` for user-facing `422 Unprocessable Entity` validation errors. All other errors, and panics, return `500 Internal Server Error` with a generic `"action failed"` message. `arc` logs the real error with the action name and registration `file:line`; in [dev mode](dev-tools.md) the client also gets it for the error overlay.
 - **Safe redirects:** `arc.Redirect` rejects external and protocol-relative URLs with `400 Bad Request`.
 
-## Single-Round-Trip Revalidation
+## Single-Round-Trip and Scoped Revalidation
 
-When called from React (`<Form action="tasks.create">` or `useAction("tasks.create")`), the client sends `Accept: application/x-ndjson` and `X-Arc-Route`. After the action succeeds, Go re-runs the active route's loaders and streams `action`, `init`, and `defer` frames in the same HTTP response.
+When called from React (`<Form action="tasks.create">`, `useAction("tasks.create")`, or `useFetcher()`), the client sends `Accept: application/x-ndjson` and `X-Arc-Route`. After the action succeeds, Go re-runs the active route's loaders and streams `action`, `init`, and `defer` frames in the same HTTP response.
+
+Control revalidation per call when a full reload is unnecessary:
+
+- Skip revalidation with `submit(input, { revalidate: false })` or `<Form action="..." revalidate={false}>` (sends `X-Arc-Revalidate: none` and returns only the `action` frame).
+- Revalidate specific route IDs with `submit(input, { revalidate: ["tasks"] })` or `<Form action="..." revalidate={["tasks"]}>` (sends `X-Arc-Only: tasks`).
+- Use `useFetcher()` for independent, concurrent non-navigating action submissions (`fetcher.submit(...)`) and read-only query loads (`fetcher.load(...)`) on individual list rows or popovers.
 
 ## Field Validation Errors and Form State
 
@@ -48,7 +54,7 @@ Return `arc.ActionFieldErrors("validation failed", map[string]string{"title": "t
 
 ## Cookies, Headers, and Action Middleware
 
-Actions receive `w *arc.Responder` and can call `w.SetCookie(cookie)` and `w.SetHeader(key, value)` to set or clear session cookies on login/logout. Cookies set or deleted by an action are propagated into the same-round-trip revalidation request so loaders immediately see the updated session state.
+Actions receive `w *arc.Responder` and can call `w.SetCookie(cookie)`, `w.SetHeader(key, value)`, and `w.ClearClientCache()` to set/clear session cookies and purge client caches on login/logout. Cookies set or deleted by an action are propagated into the same-round-trip revalidation request so loaders immediately see the updated session state.
 
 Attach middleware globally with `arc.WithActionMiddleware(mw...)` or per action with `arc.ActionUse(mw...)`.
 
